@@ -1520,7 +1520,9 @@ dependencies = [
 name = "block-verification-stage"
 version = "5.1.0-alpha.0"
 dependencies = [
+ "bytes",
  "solana-clock",
+ "solana-entry",
  "solana-hash",
 ]
 
