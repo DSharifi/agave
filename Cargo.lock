@@ -1520,6 +1520,7 @@ dependencies = [
 name = "block-verification-stage"
 version = "5.1.0-alpha.0"
 dependencies = [
+ "agave-transaction-view",
  "bytes",
  "crossbeam-channel",
  "shaq",
@@ -1527,8 +1528,10 @@ dependencies = [
  "solana-entry",
  "solana-hash",
  "solana-keypair",
+ "solana-signature",
  "solana-signer",
  "solana-system-transaction",
+ "solana-transaction",
  "test-case",
  "thiserror 2.0.21",
 ]
