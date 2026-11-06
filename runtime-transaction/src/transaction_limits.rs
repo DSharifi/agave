@@ -24,7 +24,7 @@ const MAX_LEGACY_AND_V0_TRANSACTION_SIZE: usize = 1232;
 /// Maximum serialized transaction size for v1 transactions, in bytes.
 pub const MAX_V1_TRANSACTION_SIZE: usize = 4096;
 const MAX_V1_SIGNATURES: usize = 12;
-const MAX_V1_ACCOUNTS: usize = 128;
+pub const MAX_V1_ACCOUNTS: usize = 128;
 
 /// Account count limits selected by transaction format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
