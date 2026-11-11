@@ -21,16 +21,21 @@ use {
             signature_verification, transaction_check, transaction_execution,
         },
     },
+    agave_scheduling_utils::thread_aware_account_locks::{ThreadAwareAccountLocks, ThreadSet},
+    ahash::AHashSet,
     crossbeam_channel::{Receiver, RecvError, Sender, TrySendError, bounded, never, select},
     solana_accounts_db::bank_id::BankId,
     solana_clock::Slot,
     solana_entry::entry::EntryVerificationData,
     solana_hash::Hash,
+    solana_pubkey::Pubkey,
     solana_runtime::bank_forks::BankForks,
     solana_runtime_transaction::runtime_transaction::ReplayTransaction,
+    solana_svm_transaction::svm_message::SVMMessage,
     std::{
         collections::VecDeque,
         iter, mem,
+        num::NonZeroUsize,
         sync::{
             Arc, RwLock,
             atomic::{AtomicBool, Ordering},
@@ -85,6 +90,8 @@ pub(super) struct BlockVerificationScheduler {
     workers_shutdown_signal: ShutdownOnDrop,
 
     blocks_in_progress: Vec<BlockVerificationState>,
+    max_transactions_scanned_per_dispatch: usize,
+    unschedulable_accounts: UnschedulableAccounts,
 
     entry_hash_verification_workers: VerificationWorkers,
     signature_verification_workers: VerificationWorkers,
@@ -183,6 +190,7 @@ impl BlockVerificationScheduler {
             signature_verification_workers,
             transaction_check_workers,
             transaction_execution_workers,
+            scheduler_config.max_transactions_scanned_per_dispatch,
         );
 
         let scheduler_thread_join_handle =
@@ -209,6 +217,7 @@ impl BlockVerificationScheduler {
         signature_verification_workers: VerificationWorkers,
         transaction_check_workers: VerificationWorkers,
         transaction_execution_workers: VerificationWorkers,
+        max_transactions_scanned_per_dispatch: NonZeroUsize,
     ) -> Self {
         Self {
             replay_message_receiver,
@@ -220,6 +229,8 @@ impl BlockVerificationScheduler {
             shutdown_signal,
             workers_shutdown_signal,
             blocks_in_progress: Vec::new(),
+            max_transactions_scanned_per_dispatch: max_transactions_scanned_per_dispatch.get(),
+            unschedulable_accounts: UnschedulableAccounts::default(),
             buffered_replay_response_messages: VecDeque::new(),
             buffered_signature_verification_requests: VecDeque::new(),
             buffered_transaction_check_requests: VecDeque::new(),
@@ -400,6 +411,7 @@ impl BlockVerificationScheduler {
             bank_id,
             parent_bank_last_entry_hash,
             slot,
+            self.transaction_execution_queues.num_workers(),
         ));
     }
 
@@ -630,6 +642,7 @@ impl BlockVerificationScheduler {
         TransactionExecutionResponse {
             bank_id,
             worker_index,
+            transaction,
             result,
         }: TransactionExecutionResponse,
     ) {
@@ -639,6 +652,10 @@ impl BlockVerificationScheduler {
         let block_verification_state = self
             .block_verification_state_mut(bank_id)
             .expect("a block is only released once none of its requests are in flight");
+
+        block_verification_state
+            .account_locks
+            .unlock_accounts(transaction_account_locks(&transaction), worker_index);
 
         let progress_tracker = &mut block_verification_state.progress_tracker;
 
@@ -660,59 +677,123 @@ impl BlockVerificationScheduler {
             };
         }
 
-        // there is room to dispatch the next transaction in the block if it's checked
         self.dispatch_transaction_executions();
     }
 
+    /// Sends the transactions that are ready for execution to the execution workers with room.
+    /// Conflicting transactions of a block execute in block order.
     fn dispatch_transaction_executions(&mut self) {
-        for block_verification_state in &mut self.blocks_in_progress {
-            let least_busy_worker_index = (0..self.transaction_execution_queues.num_workers())
-                .min_by_key(|&worker_index| {
-                    self.transaction_execution_queues
-                        .requests_in_flight(worker_index)
-                })
-                .expect("the stage has at least one execution worker");
-            let every_worker_is_full = !self
+        let mut workers_with_room = ThreadSet::none();
+        for worker_index in 0..self.transaction_execution_queues.num_workers() {
+            if self
                 .transaction_execution_queues
-                .can_send_request(least_busy_worker_index);
-            if every_worker_is_full {
+                .can_send_request(worker_index)
+            {
+                workers_with_room.insert(worker_index);
+            }
+        }
+
+        for block_verification_state in &mut self.blocks_in_progress {
+            if workers_with_room.is_empty() {
                 return;
             }
-
-            let progress_tracker = &mut block_verification_state.progress_tracker;
-            if block_verification_state.tracking_state != BlockTrackingState::InProgress
-                || progress_tracker.transaction_execution_jobs_pending > 0
-            {
+            if block_verification_state.tracking_state != BlockTrackingState::InProgress {
                 continue;
             }
 
-            let Some(transaction) = block_verification_state
+            self.unschedulable_accounts.clear();
+            let mut num_transactions_scanned: usize = 0;
+            let num_transactions_sent_in_order =
+                block_verification_state.num_transactions_sent_in_order;
+            let transaction_execution_states_not_sent = block_verification_state
                 .transaction_execution_states
-                .get_mut(block_verification_state.next_transaction_index_to_execute)
-                .and_then(TransactionExecutionState::take_for_execution)
-            else {
-                continue;
-            };
+                .iter_mut()
+                .skip(num_transactions_sent_in_order);
 
-            block_verification_state.next_transaction_index_to_execute = block_verification_state
-                .next_transaction_index_to_execute
-                .checked_add(1)
-                .expect("the transaction indices of a block are bounded by the size of a block");
+            for transaction_execution_state in transaction_execution_states_not_sent {
+                let scan_limit_is_reached =
+                    num_transactions_scanned == self.max_transactions_scanned_per_dispatch;
+                if scan_limit_is_reached || workers_with_room.is_empty() {
+                    break;
+                }
 
-            progress_tracker.transaction_execution_jobs_pending = progress_tracker
-                .transaction_execution_jobs_pending
-                .checked_add(1)
-                .expect("an execution is only dispatched for a block with none in flight");
+                let previous_transaction_execution_state = mem::replace(
+                    transaction_execution_state,
+                    TransactionExecutionState::SentForExecution,
+                );
+                let transaction = match previous_transaction_execution_state {
+                    TransactionExecutionState::Checked(transaction) => transaction,
+                    TransactionExecutionState::SentForExecution => continue,
+                    TransactionExecutionState::AwaitingCheck => {
+                        *transaction_execution_state = TransactionExecutionState::AwaitingCheck;
+                        break;
+                    }
+                };
+                num_transactions_scanned = num_transactions_scanned
+                    .checked_add(1)
+                    .expect("the transactions scanned are bounded by the scan limit");
 
-            self.transaction_execution_queues.send(
-                least_busy_worker_index,
-                TransactionExecutionRequest {
+                let conflicts_with_held_back_transaction =
+                    self.unschedulable_accounts.conflicts_with(&transaction);
+                if conflicts_with_held_back_transaction {
+                    self.unschedulable_accounts.insert(&transaction);
+                    *transaction_execution_state = TransactionExecutionState::Checked(transaction);
+                    continue;
+                }
+
+                let select_least_busy_worker = |schedulable_workers: ThreadSet| {
+                    schedulable_workers
+                        .contained_threads_iter()
+                        .min_by_key(|&worker_index| {
+                            self.transaction_execution_queues
+                                .requests_in_flight(worker_index)
+                        })
+                        .expect("thread set is non empty")
+                };
+                let lock_result = block_verification_state.account_locks.try_lock_accounts(
+                    transaction_account_locks(&transaction),
+                    workers_with_room,
+                    select_least_busy_worker,
+                );
+                let Ok(worker_index) = lock_result else {
+                    self.unschedulable_accounts.insert(&transaction);
+                    *transaction_execution_state = TransactionExecutionState::Checked(transaction);
+                    continue;
+                };
+
+                let progress_tracker = &mut block_verification_state.progress_tracker;
+                progress_tracker.transaction_execution_jobs_pending = progress_tracker
+                    .transaction_execution_jobs_pending
+                    .checked_add(1)
+                    .expect("number of transactions executed in flight is bounded");
+
+                let request = TransactionExecutionRequest {
                     bank_id: block_verification_state.bank_id,
                     slot: block_verification_state.slot,
-                    worker_index: least_busy_worker_index,
+                    worker_index,
                     transaction,
-                },
-            );
+                };
+                self.transaction_execution_queues
+                    .send(worker_index, request);
+
+                let worker_is_full = !self
+                    .transaction_execution_queues
+                    .can_send_request(worker_index);
+                if worker_is_full {
+                    workers_with_room.remove(worker_index);
+                }
+            }
+
+            let num_transactions_newly_sent_in_order = block_verification_state
+                .transaction_execution_states
+                .iter()
+                .skip(num_transactions_sent_in_order)
+                .take_while(|state| matches!(state, TransactionExecutionState::SentForExecution))
+                .count();
+            block_verification_state.num_transactions_sent_in_order =
+                num_transactions_sent_in_order
+                    .checked_add(num_transactions_newly_sent_in_order)
+                    .expect("the transactions sent are bounded by the transactions of a block");
         }
     }
 
@@ -733,11 +814,17 @@ struct BlockVerificationState {
     tracking_state: BlockTrackingState,
     progress_tracker: BlockVerificationStatus,
     transaction_execution_states: Vec<TransactionExecutionState>,
-    next_transaction_index_to_execute: usize,
+    num_transactions_sent_in_order: usize,
+    account_locks: ThreadAwareAccountLocks,
 }
 
 impl BlockVerificationState {
-    fn new(bank_id: BankId, parent_bank_last_entry_hash: Hash, slot: Slot) -> Self {
+    fn new(
+        bank_id: BankId,
+        parent_bank_last_entry_hash: Hash,
+        slot: Slot,
+        num_execution_workers: usize,
+    ) -> Self {
         Self {
             bank_id,
             last_entry_hash: parent_bank_last_entry_hash,
@@ -745,7 +832,8 @@ impl BlockVerificationState {
             tracking_state: BlockTrackingState::InProgress,
             progress_tracker: BlockVerificationStatus::default(),
             transaction_execution_states: Vec::new(),
-            next_transaction_index_to_execute: 0,
+            num_transactions_sent_in_order: 0,
+            account_locks: ThreadAwareAccountLocks::new(num_execution_workers),
         }
     }
 
@@ -758,8 +846,8 @@ impl BlockVerificationState {
 
         match &self.tracking_state {
             BlockTrackingState::InProgress => {
-                let all_transactions_executed = self.next_transaction_index_to_execute
-                    == self.transaction_execution_states.len();
+                let all_transactions_executed =
+                    self.num_transactions_sent_in_order == self.transaction_execution_states.len();
                 let verified =
                     self.progress_tracker.all_entries_are_submitted && all_transactions_executed;
                 verified.then_some(BlockVerificationOutcome::Verified)
@@ -787,16 +875,44 @@ enum TransactionExecutionState {
     SentForExecution,
 }
 
-impl TransactionExecutionState {
-    fn take_for_execution(&mut self) -> Option<Box<ReplayTransaction>> {
-        match mem::replace(self, Self::SentForExecution) {
-            Self::Checked(transaction) => Some(transaction),
-            state => {
-                *self = state;
-                None
+/// The accounts of the transactions of a block that are held back from execution.
+#[derive(Default)]
+struct UnschedulableAccounts {
+    read: AHashSet<Pubkey>,
+    written: AHashSet<Pubkey>,
+}
+
+impl UnschedulableAccounts {
+    fn clear(&mut self) {
+        self.read.clear();
+        self.written.clear();
+    }
+
+    fn conflicts_with(&self, transaction: &ReplayTransaction) -> bool {
+        transaction_account_locks(transaction).any(|(account, is_writable)| {
+            self.written.contains(account) || (is_writable && self.read.contains(account))
+        })
+    }
+
+    fn insert(&mut self, transaction: &ReplayTransaction) {
+        for (account, is_writable) in transaction_account_locks(transaction) {
+            if is_writable {
+                self.written.insert(*account);
+            } else {
+                self.read.insert(*account);
             }
         }
     }
+}
+
+fn transaction_account_locks(
+    transaction: &ReplayTransaction,
+) -> impl Iterator<Item = (&Pubkey, bool)> + Clone {
+    transaction
+        .account_keys()
+        .iter()
+        .enumerate()
+        .map(|(index, account)| (account, transaction.is_writable(index)))
 }
 
 #[derive(Debug)]
@@ -831,6 +947,7 @@ mod tests {
         solana_keypair::Keypair,
         solana_runtime::bank::Bank,
         solana_signer::Signer,
+        solana_svm_transaction::svm_transaction::SVMStaticTransaction,
         solana_system_transaction as system_transaction,
         solana_transaction::TransactionVerificationMode,
         std::num::NonZeroUsize,
@@ -845,6 +962,7 @@ mod tests {
     const TRANSACTION_CHECK_QUEUE_SIZE: usize = 6;
     const NUM_TRANSACTION_EXECUTION_WORKERS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
     const TRANSACTION_EXECUTION_QUEUE_SIZE: NonZeroUsize = NonZeroUsize::new(2).unwrap();
+    const MAX_TRANSACTIONS_SCANNED_PER_DISPATCH: NonZeroUsize = NonZeroUsize::new(8).unwrap();
     const OUTCOME_CHANNEL_SIZE: usize = 64;
 
     /// Flushes the completed blocks after every handler call, like the event loop.
@@ -892,6 +1010,7 @@ mod tests {
                 VerificationWorkers::none(),
                 VerificationWorkers::none(),
                 VerificationWorkers::none(),
+                MAX_TRANSACTIONS_SCANNED_PER_DISPATCH,
             );
 
             Self {
@@ -976,6 +1095,11 @@ mod tests {
                 .transaction_check_request_consumer
                 .try_read()
                 .expect("tests only respond to requests the scheduler sent");
+            self.respond_to_transaction_check(request);
+        }
+
+        /// Answers the request as passing the check
+        fn respond_to_transaction_check(&mut self, request: TransactionCheckRequest) {
             let transaction = Bank::default_for_tests()
                 .verify_transaction(request.transaction, TransactionVerificationMode::HashOnly)
                 .expect("the tests only submit transactions that pass the check");
@@ -1001,6 +1125,7 @@ mod tests {
                 .handle_transaction_execution_response(TransactionExecutionResponse {
                     bank_id: request.bank_id,
                     worker_index: request.worker_index,
+                    transaction: request.transaction,
                     result,
                 });
             self.scheduler.try_flush_completed_blocks().unwrap();
@@ -1030,6 +1155,12 @@ mod tests {
 
         fn transaction_check_requests_in_flight(&self) -> usize {
             self.scheduler.transaction_check_queue.requests_in_flight()
+        }
+
+        fn transaction_execution_requests_in_flight(&self, worker_index: usize) -> usize {
+            self.scheduler
+                .transaction_execution_queues
+                .requests_in_flight(worker_index)
         }
     }
 
@@ -1418,5 +1549,97 @@ mod tests {
 
         // The freed room can be used, so the next entry is sent without the queue overflowing.
         scheduler.submit_entries(BANK_ID, arbitrary_entries_with_a_transaction(1));
+    }
+
+    #[test]
+    fn transaction_conflicting_with_an_executing_one_is_queued_behind_it_on_its_worker() {
+        let mut scheduler = ManuallyDrivenScheduler::new();
+
+        let payer = Keypair::new();
+        let transactions = vec![
+            system_transaction::transfer(&payer, &Pubkey::new_unique(), 1, Hash::default()),
+            system_transaction::transfer(&payer, &Pubkey::new_unique(), 1, Hash::default()),
+        ];
+        let signatures_in_block_order =
+            [transactions[0].signatures[0], transactions[1].signatures[0]];
+
+        scheduler.begin_block(BANK_ID, SLOT, PARENT_BANK_LAST_ENTRY_HASH);
+        scheduler.submit_entries(
+            BANK_ID,
+            entry_views_for_tests(vec![next_entry(&Hash::default(), 1, transactions)]),
+        );
+        scheduler.respond_transaction_check();
+        scheduler.respond_transaction_check();
+
+        assert_eq!(
+            (
+                scheduler.transaction_execution_requests_in_flight(0),
+                scheduler.transaction_execution_requests_in_flight(1),
+            ),
+            (2, 0),
+            "both transfers write the payer, so the second one must execute on the worker of the \
+             first one"
+        );
+        let worker_requests = &mut scheduler.transaction_execution_request_consumers[0];
+        assert_eq!(
+            [worker_requests.try_read(), worker_requests.try_read()]
+                .map(|request| *request.unwrap().transaction.signature()),
+            signatures_in_block_order
+        );
+    }
+
+    #[test]
+    fn transaction_is_not_sent_for_execution_before_the_earlier_ones_are_checked() {
+        let mut scheduler = ManuallyDrivenScheduler::new();
+
+        // The transfers have no account in common.
+        let transactions = vec![
+            system_transaction::transfer(
+                &Keypair::new(),
+                &Pubkey::new_unique(),
+                1,
+                Hash::default(),
+            ),
+            system_transaction::transfer(
+                &Keypair::new(),
+                &Pubkey::new_unique(),
+                1,
+                Hash::default(),
+            ),
+        ];
+
+        scheduler.begin_block(BANK_ID, SLOT, PARENT_BANK_LAST_ENTRY_HASH);
+        scheduler.submit_entries(
+            BANK_ID,
+            entry_views_for_tests(vec![next_entry(&Hash::default(), 1, transactions)]),
+        );
+        let first_request = scheduler
+            .transaction_check_request_consumer
+            .try_read()
+            .unwrap();
+        let second_request = scheduler
+            .transaction_check_request_consumer
+            .try_read()
+            .unwrap();
+
+        scheduler.respond_to_transaction_check(second_request);
+        assert_eq!(
+            (
+                scheduler.transaction_execution_requests_in_flight(0),
+                scheduler.transaction_execution_requests_in_flight(1),
+            ),
+            (0, 0),
+            "the accounts of the first transfer are unknown until it is checked, so the second \
+             one must wait for its check"
+        );
+
+        scheduler.respond_to_transaction_check(first_request);
+        assert_eq!(
+            (
+                scheduler.transaction_execution_requests_in_flight(0),
+                scheduler.transaction_execution_requests_in_flight(1),
+            ),
+            (1, 1)
+        );
     }
 }
