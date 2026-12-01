@@ -203,7 +203,7 @@ use {
     solana_transaction::{
         Transaction, TransactionVerificationMode,
         sanitized::{MessageHash, SanitizedTransaction},
-        versioned::VersionedTransaction,
+        versioned::{TransactionVersion as SdkTransactionVersion, VersionedTransaction},
     },
     solana_transaction_context::{
         transaction::TransactionReturnData, transaction_accounts::KeyedAccountSharedData,
@@ -5624,6 +5624,30 @@ impl Bank {
         }
     }
 
+    /// Check the full serialized transaction against this bank's active size limit.
+    pub fn check_transaction_size(
+        &self,
+        version: SdkTransactionVersion,
+        size: usize,
+    ) -> Result<()> {
+        const PRE_SIMD_0742_V1_TRANSACTION_SIZE: usize = 4096;
+        let limit = match version {
+            SdkTransactionVersion::Legacy(_) | SdkTransactionVersion::Number(0) => PACKET_DATA_SIZE,
+            SdkTransactionVersion::Number(1) => {
+                if self.feature_set.snapshot().increase_tx_v1_size_limit {
+                    solana_message::v1::MAX_TRANSACTION_SIZE
+                } else {
+                    PRE_SIMD_0742_V1_TRANSACTION_SIZE
+                }
+            }
+            SdkTransactionVersion::Number(_) => return Err(TransactionError::SanitizeFailure),
+        };
+        if size > limit {
+            return Err(TransactionError::SanitizeFailure);
+        }
+        Ok(())
+    }
+
     /// Verify the transaction signatures, hash and other metadata.
     pub fn verify_transaction<D>(
         &self,
@@ -5633,19 +5657,11 @@ impl Bank {
     where
         D: AsRef<[u8]>,
     {
-        let max_transaction_size = match tx.version() {
-            TransactionVersion::V1 => solana_message::v1::MAX_TRANSACTION_SIZE,
-            _ => PACKET_DATA_SIZE,
-        };
+        self.check_transaction_size(tx.version().into(), tx.data().len())?;
 
         // WARNING: Any pending features added here most likely must also be checked in
         //          `Bank::resanitize_transaction_minimally`.
         {
-            let size = tx.data().len();
-            if size > max_transaction_size {
-                return Err(TransactionError::SanitizeFailure);
-            }
-
             let sanitized_tx = tx
                 .sanitize()
                 .map_err(|_| TransactionError::SanitizeFailure)?;

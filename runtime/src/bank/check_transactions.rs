@@ -20,10 +20,26 @@ use {
         transaction_error_metrics::TransactionErrorMetrics,
     },
     solana_svm_transaction::svm_message::SVMStaticMessage,
+    solana_transaction::versioned::TransactionVersion,
     solana_transaction_error::{TransactionError, TransactionResult},
 };
 
 impl Bank {
+    // Runtime constructors have already enforced the format maximum. Only v1 can have
+    // a stricter limit at this bank than at the bank that admitted the transaction.
+    fn check_sanitized_transaction_size(
+        &self,
+        tx: &impl StaticTransactionWithMeta,
+    ) -> TransactionResult<()> {
+        let version = tx.version();
+        if matches!(version, TransactionVersion::Number(1))
+            && !self.feature_set.snapshot().increase_tx_v1_size_limit
+        {
+            self.check_transaction_size(version, tx.serialized_size())?;
+        }
+        Ok(())
+    }
+
     /// A single-transaction check function that validates nonces with strict size and
     /// authority, returning the validated nonce address, and does not check status cache.
     pub fn check_transaction_without_status_cache(
@@ -32,6 +48,7 @@ impl Bank {
         max_age: usize,
         error_counters: &mut TransactionErrorMetrics,
     ) -> TransactionResult<Option<Pubkey>> {
+        self.check_sanitized_transaction_size(tx)?;
         let hash_queue = self.blockhash_queue.read().unwrap();
         let next_durable_nonce = hash_queue.next_durable_nonce();
         let strict_nonce_checks = true;
@@ -133,6 +150,7 @@ impl Bank {
                 .map(|(tx, lock_result)| {
                     let tx = tx.borrow();
                     lock_result.clone()?;
+                    self.check_sanitized_transaction_size(tx)?;
 
                     let compute_budget_and_limits =
                         self.check_compute_budget_and_limits(tx, error_counters)?;

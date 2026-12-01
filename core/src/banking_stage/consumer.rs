@@ -765,6 +765,102 @@ mod tests {
     }
 
     #[test]
+    fn test_record_buffered_transaction_uses_execution_bank_size_limit() {
+        use {
+            crate::banking_stage::transaction_scheduler::receive_and_buffer::{
+                IngressCheckError, precheck_transaction,
+            },
+            agave_transaction_view::transaction_version::TransactionVersion,
+            solana_runtime::test_utils::{
+                add_transaction_padding_program, signed_transaction_with_size,
+            },
+        };
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_slow_genesis_config(1_000_000);
+        let feature = agave_feature_set::increase_tx_v1_size_limit::id();
+        let program_id = Pubkey::new_unique();
+        let new_bank = |active| {
+            let mut bank = Bank::new_for_tests(&genesis_config);
+            if active {
+                bank.activate_feature(&feature);
+            } else {
+                bank.deactivate_feature(&feature);
+            }
+            add_transaction_padding_program(&mut bank, program_id);
+            bank.wrap_with_bank_forks_for_tests()
+        };
+        let (admission_bank, _admission_forks) = new_bank(true);
+        let (inactive_bank, _inactive_forks) = new_bank(false);
+        let tx = signed_transaction_with_size(
+            TransactionVersion::V1,
+            8192,
+            &mint_keypair,
+            program_id,
+            admission_bank.last_blockhash(),
+        );
+        let bytes = bytes::Bytes::from(wincode::serialize(&tx).unwrap());
+        assert!(matches!(
+            precheck_transaction(
+                bytes.clone(),
+                &admission_bank,
+                &inactive_bank,
+                &Default::default()
+            ),
+            Err(IngressCheckError::Transaction(
+                TransactionError::SanitizeFailure
+            )),
+        ));
+        let mut state =
+            precheck_transaction(bytes, &inactive_bank, &admission_bank, &Default::default())
+                .unwrap()
+                .state;
+        let (transaction, max_age) = state.take_transaction_for_scheduling();
+        for (bank, active) in [(&inactive_bank, false), (&admission_bank, true)] {
+            let (sender, mut receiver) = record_channels(false);
+            receiver.restart(bank.bank_id());
+            let consumer = Consumer::new(
+                Committer::new(None, None),
+                TransactionRecorder::new(sender),
+                None,
+            );
+            let output = consumer.process_and_record_aged_transactions(
+                bank,
+                slice::from_ref(&transaction),
+                slice::from_ref(&max_age),
+                &ExecutionFlags {
+                    simulate: false,
+                    drop_on_failure: false,
+                    all_or_nothing: false,
+                },
+            );
+            let results = output
+                .execute_and_commit_transactions_output
+                .commit_transactions_result
+                .unwrap();
+            receiver.shutdown();
+            if active {
+                assert_matches!(
+                    results.as_slice(),
+                    [CommitTransactionDetails::Committed { result: Ok(()), .. }]
+                );
+                let record = receiver.drain().next().unwrap();
+                assert_eq!(record.transactions.as_slice(), slice::from_ref(&tx));
+            } else {
+                assert_matches!(
+                    results.as_slice(),
+                    [CommitTransactionDetails::NotCommitted(
+                        TransactionError::SanitizeFailure
+                    )]
+                );
+                assert!(receiver.drain().next().is_none());
+            }
+        }
+    }
+
+    #[test]
     fn test_bank_process_and_record_transactions() {
         let TestFrame {
             mint_keypair,

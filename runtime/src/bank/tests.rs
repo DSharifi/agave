@@ -82,7 +82,7 @@ use {
     solana_lattice_hash::lt_hash::LtHash,
     solana_message::{
         Message, MessageHeader, SanitizedMessage, VersionedMessage,
-        compiled_instruction::CompiledInstruction, v0, v1,
+        compiled_instruction::CompiledInstruction, v1,
     },
     solana_native_token::LAMPORTS_PER_SOL,
     solana_nonce::{self as nonce, state::DurableNonce},
@@ -9474,79 +9474,33 @@ fn test_verify_transactions_packet_data_size() {
 }
 
 #[test]
-fn test_verify_transactions_tx_v1_size_limit_does_not_relax_legacy_or_v0() {
-    let GenesisConfigInfo { genesis_config, .. } =
-        create_genesis_config_with_leader(42, &solana_pubkey::new_rand(), 42);
-    let bank = Bank::new_for_tests(&genesis_config);
-
-    let recent_blockhash = Hash::new_unique();
-    let keypair = Keypair::new();
-    let pubkey = keypair.pubkey();
-    let make_instructions = |size| {
-        std::iter::repeat_with(|| system_instruction::transfer(&pubkey, &Pubkey::new_unique(), 1))
-            .take(size)
-            .collect::<Vec<_>>()
-    };
-    let make_legacy_transaction = |size| {
-        let ixs = make_instructions(size);
-        let message = Message::new(&ixs, Some(&pubkey));
-        VersionedTransaction::from(Transaction::new(&[&keypair], message, recent_blockhash))
-    };
-    let make_v0_transaction = |size| {
-        let ixs = make_instructions(size);
-        let message = v0::Message::try_compile(&pubkey, &ixs, &[], recent_blockhash).unwrap();
-        VersionedTransaction::try_new(VersionedMessage::V0(message), &[&keypair]).unwrap()
-    };
-    let make_v1_transaction = |size| {
-        let ixs = make_instructions(size);
-        let message = v1::Message::try_compile_with_config(
-            &pubkey,
-            &ixs,
-            recent_blockhash,
-            v1::TransactionConfig::empty(),
-        )
-        .unwrap();
-        VersionedTransaction::try_new(VersionedMessage::V1(message), &[&keypair]).unwrap()
-    };
-    let oversized_but_tx_v1_sized = |make_transaction: &dyn Fn(usize) -> VersionedTransaction| {
-        (1..=64)
-            .map(make_transaction)
-            .find(|tx| {
-                let size = wincode::serialized_size(tx).unwrap();
-                size > PACKET_DATA_SIZE as u64
-                    && size <= solana_message::v1::MAX_TRANSACTION_SIZE as u64
-            })
-            .expect("test transaction with size between packet and tx v1 limits")
-    };
-
-    let legacy_tx = oversized_but_tx_v1_sized(&make_legacy_transaction);
-    let legacy_transaction_view = transaction_view_from_versioned_transaction(legacy_tx).unwrap();
-    assert_matches!(
-        bank.verify_transaction(
-            legacy_transaction_view,
-            TransactionVerificationMode::FullVerification
-        ),
-        Err(TransactionError::SanitizeFailure)
+fn test_v1_transaction_size_checked_before_signatures() {
+    let GenesisConfigInfo {
+        genesis_config,
+        mint_keypair,
+        ..
+    } = create_genesis_config_with_leader(1_000_000, &Pubkey::new_unique(), 1_000_000);
+    let mut bank = Bank::new_for_tests(&genesis_config);
+    let feature = feature_set::increase_tx_v1_size_limit::id();
+    let mut transaction = crate::test_utils::signed_transaction_with_size(
+        TransactionVersion::V1,
+        8192,
+        &mint_keypair,
+        system_program::id(),
+        bank.last_blockhash(),
     );
-
-    let v0_tx = oversized_but_tx_v1_sized(&make_v0_transaction);
-    let v0_transaction_view = transaction_view_from_versioned_transaction(v0_tx).unwrap();
+    transaction.signatures[0] = Signature::default();
+    bank.deactivate_feature(&feature);
+    let view = transaction_view_from_versioned_transaction(transaction.clone()).unwrap();
     assert_matches!(
-        bank.verify_transaction(
-            v0_transaction_view,
-            TransactionVerificationMode::FullVerification
-        ),
-        Err(TransactionError::SanitizeFailure)
+        bank.verify_transaction(view, TransactionVerificationMode::FullVerification),
+        Err(TransactionError::SanitizeFailure),
     );
-
-    let v1_tx = oversized_but_tx_v1_sized(&make_v1_transaction);
-    let v1_transaction_view = transaction_view_from_versioned_transaction(v1_tx).unwrap();
-    assert!(
-        bank.verify_transaction(
-            v1_transaction_view,
-            TransactionVerificationMode::FullVerification
-        )
-        .is_ok()
+    bank.activate_feature(&feature);
+    let view = transaction_view_from_versioned_transaction(transaction).unwrap();
+    assert_matches!(
+        bank.verify_transaction(view, TransactionVerificationMode::FullVerification),
+        Err(TransactionError::SignatureFailure),
     );
 }
 
