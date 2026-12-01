@@ -1,23 +1,20 @@
 #[cfg(feature = "dev-context-only-utils")]
 use qualifier_attr::qualifiers;
+#[cfg(feature = "stable-abi")]
+use solana_frozen_abi_macro::{StableAbi, StableAbiSample};
 use {
     crate::{stake_history::StakeHistory, stakes::SerdeStakesToStakeFormat},
-    serde::{
-        Deserialize, Deserializer, Serialize, Serializer,
-        de::{SeqAccess, Visitor},
-    },
+    agave_votor_messages::stake::{NonZeroStake, Stake as StakeType},
     solana_bls_signatures::pubkey::{
         PopVerified, PubkeyAffine as BLSPubkeyAffine, PubkeyCompressed as BLSPubkeyCompressed,
     },
     solana_clock::Epoch,
     solana_pubkey::Pubkey,
-    solana_stake_interface::state::Stake,
+    solana_stake_interface::state::Stake as InterfaceStake,
     solana_vote::vote_account::{VoteAccounts, VoteAccountsHashMap},
     solana_vote_interface::state::BLS_PUBLIC_KEY_COMPRESSED_SIZE,
     std::{
         collections::HashMap,
-        fmt,
-        num::NonZero,
         sync::{Arc, OnceLock},
     },
     wincode::{SchemaRead, SchemaWrite, WriteResult, adapter::DiscardSeq, len::BincodeLen},
@@ -38,7 +35,7 @@ pub struct BLSPubkeyStakeEntry {
     /// The bls pubkey of the validator specified in the vote account
     pub bls_pubkey: PopVerified<BLSPubkeyAffine>,
     /// The stake of the validator
-    pub stake: NonZero<u64>,
+    pub stake: NonZeroStake,
 }
 
 /// Container to store a mapping from validator [`BLSPubkeyAffine`] to rank.
@@ -55,7 +52,7 @@ pub struct BLSPubkeyToRankMap {
     /// a mapping from the node identity pubkey to the node's rank.
     node_pubkey_to_rank: HashMap<Pubkey, u16>,
     /// Total stake delegated to this validator.
-    total_stake: NonZero<u64>,
+    total_stake: NonZeroStake,
 }
 
 pub(crate) fn bls_pubkey_compressed_bytes_to_bls_pubkey(
@@ -76,7 +73,7 @@ impl BLSPubkeyToRankMap {
         let mut bls_pubkey_counts = HashMap::new();
         let mut node_pubkey_counts = HashMap::new();
         for (&vote_account_pubkey, (stake, account)) in epoch_vote_accounts_hash_map {
-            let Some(stake) = NonZero::new(*stake) else {
+            let Some(stake) = NonZeroStake::new(*stake) else {
                 continue;
             };
             let node_pubkey = *account.vote_state_view().node_pubkey();
@@ -108,10 +105,10 @@ impl BLSPubkeyToRankMap {
                 .collect();
         let total_stake = keys_stake_entry_with_compressed
             .iter()
-            .fold(0u64, |stake, (entry, _)| {
-                stake.saturating_add(entry.stake.get())
+            .fold(StakeType(0), |stake, (entry, _)| {
+                stake.add(StakeType::from(entry.stake))
             });
-        let total_stake = NonZero::new(total_stake).expect("total stakes should not be 0");
+        let total_stake = NonZeroStake::new(total_stake.0).expect("total stakes should not be 0");
         keys_stake_entry_with_compressed.sort_by(
             |(a_entry, a_pubkey_compressed), (b_entry, b_pubkey_compressed)| {
                 b_entry
@@ -149,7 +146,7 @@ impl BLSPubkeyToRankMap {
         self.sorted_pubkeys.len()
     }
 
-    pub fn total_stake(&self) -> NonZero<u64> {
+    pub fn total_stake(&self) -> NonZeroStake {
         self.total_stake
     }
 
@@ -159,6 +156,12 @@ impl BLSPubkeyToRankMap {
 
     pub fn get_pubkey_stake_entry(&self, index: usize) -> Option<&BLSPubkeyStakeEntry> {
         self.sorted_pubkeys.get(index)
+    }
+
+    /// Iterates over validators in rank order.
+    pub fn iter(&self) -> impl Iterator<Item = (u16, &BLSPubkeyStakeEntry)> {
+        // Construction checks that every rank fits in a u16.
+        (0..=u16::MAX).zip(&self.sorted_pubkeys)
     }
 
     /// Returns a node's rank and its canonical stake entry.
@@ -173,8 +176,8 @@ impl BLSPubkeyToRankMap {
     }
 }
 
-#[cfg_attr(feature = "frozen-abi", derive(StableAbi, StableAbiSample))]
-#[derive(Clone, Serialize, Debug, Deserialize, Default, PartialEq, Eq, SchemaRead, SchemaWrite)]
+#[cfg_attr(feature = "stable-abi", derive(StableAbi, StableAbiSample))]
+#[derive(Clone, Debug, Default, PartialEq, Eq, SchemaRead, SchemaWrite)]
 pub struct NodeVoteAccounts {
     pub vote_accounts: Vec<Pubkey>,
     pub total_stake: u64,
@@ -185,15 +188,15 @@ pub struct NodeVoteAccounts {
 /// Its bincode serializaiton format is identical as `VersionedEpochStakes`, but allows faster
 /// deserialization by ignoring serialized stake delegations entirely.
 #[cfg_attr(
-    feature = "frozen-abi",
-    derive(Serialize, SchemaWrite, StableAbi, StableAbiSample)
+    feature = "stable-abi",
+    derive(SchemaWrite, StableAbi, StableAbiSample)
 )]
-#[derive(Clone, Debug, Deserialize, SchemaRead)]
+#[derive(Clone, Debug, SchemaRead)]
 #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
 pub(crate) enum DeserializableVersionedEpochStakes {
     Current {
         #[cfg_attr(
-            feature = "frozen-abi",
+            feature = "stable-abi",
             stable_abi_sample(with = "stable_abi_sample_deserializable_epoch_stakes(rng)")
         )]
         stakes: DeserializableEpochStakes,
@@ -205,7 +208,7 @@ pub(crate) enum DeserializableVersionedEpochStakes {
 
 /// Draws in `EpochStakes` declaration order (`epoch` first, not wire order) so the sample matches
 /// the serialize side; the serializer injects empty `stake_delegations`/zero `unused`, mirrored here.
-#[cfg(feature = "frozen-abi")]
+#[cfg(feature = "stable-abi")]
 fn stable_abi_sample_deserializable_epoch_stakes(
     rng: &mut (impl solana_frozen_abi::rand::RngCore + ?Sized),
 ) -> DeserializableEpochStakes {
@@ -222,8 +225,8 @@ fn stable_abi_sample_deserializable_epoch_stakes(
     }
 }
 
-#[derive(Clone, Debug, Serialize, SchemaWrite)]
-#[cfg_attr(feature = "frozen-abi", derive(StableAbi, StableAbiSample))]
+#[derive(Clone, Debug, SchemaWrite)]
+#[cfg_attr(feature = "stable-abi", derive(StableAbi, StableAbiSample))]
 #[cfg_attr(feature = "dev-context-only-utils", derive(PartialEq))]
 pub enum VersionedEpochStakes {
     Current {
@@ -232,8 +235,7 @@ pub enum VersionedEpochStakes {
         total_stake: u64,
         node_id_to_vote_accounts: Arc<NodeIdToVoteAccounts>,
         epoch_authorized_voters: Arc<EpochAuthorizedVoters>,
-        #[cfg_attr(feature = "frozen-abi", stable_abi_sample(with = "Default::default()"))]
-        #[serde(skip)]
+        #[cfg_attr(feature = "stable-abi", stable_abi_sample(with = "Default::default()"))]
         #[wincode(skip)]
         bls_pubkey_to_rank_map: OnceLock<Arc<BLSPubkeyToRankMap>>,
     },
@@ -396,7 +398,7 @@ impl VersionedEpochStakes {
 
 /// The current version of epoch stakes
 #[derive(Clone, Debug, Default)]
-#[cfg_attr(feature = "frozen-abi", derive(StableAbi, StableAbiSample))]
+#[cfg_attr(feature = "stable-abi", derive(StableAbi, StableAbiSample))]
 #[cfg_attr(feature = "dev-context-only-utils", derive(PartialEq))]
 pub struct EpochStakes {
     epoch: Epoch,
@@ -418,10 +420,10 @@ impl EpochStakes {
 /// Needed because snapshots require additional fields no longer present in EpochStakes: the
 /// fields are reordered relative to `EpochStakes` and an always-empty `stake_delegations` list
 /// plus an unused `u64` are injected to match the historical wire format.
-#[derive(Serialize, SchemaWrite)]
+#[derive(SchemaWrite)]
 struct SerializableEpochStakes<'a> {
     vote_accounts: &'a VoteAccounts,
-    stake_delegations: Vec<(Pubkey, Stake)>,
+    stake_delegations: Vec<(Pubkey, InterfaceStake)>,
     unused: u64,
     epoch: Epoch,
     stake_history: &'a StakeHistory,
@@ -439,17 +441,7 @@ impl<'a> From<&'a EpochStakes> for SerializableEpochStakes<'a> {
     }
 }
 
-impl Serialize for EpochStakes {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        SerializableEpochStakes::from(self).serialize(serializer)
-    }
-}
-
-// Mirror the `Serialize` impl above for wincode by delegating to the same `SerializableEpochStakes`
-// wire layout, so the snapshot bytes match bincode.
+// Write through `SerializableEpochStakes`, which drops the stake delegations.
 unsafe impl<C: wincode::config::Config> SchemaWrite<C> for EpochStakes {
     type Src = Self;
 
@@ -481,15 +473,14 @@ impl From<SerdeStakesToStakeFormat> for EpochStakes {
 /// Needed because snapshots contain additional fields no longer present in EpochStakes.
 // Sampling is overridden at the parent (`DeserializableVersionedEpochStakes::Current.stakes`), so
 // no StableAbi/StableAbiSample is needed here.
-#[cfg_attr(feature = "frozen-abi", derive(Serialize, SchemaWrite))]
-#[derive(Clone, Debug, Deserialize, SchemaRead)]
+#[cfg_attr(feature = "stable-abi", derive(SchemaWrite))]
+#[derive(Clone, Debug, SchemaRead)]
 #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
 pub(crate) struct DeserializableEpochStakes {
     vote_accounts: VoteAccounts,
     // Read-and-discarded (always empty); the serialize side writes it empty too.
-    #[serde(deserialize_with = "deserialize_and_ignore_stake_delegations")]
-    #[wincode(with = "DiscardSeq<(Pubkey, Stake), BincodeLen>")]
-    _stake_delegations: Vec<(Pubkey, Stake)>,
+    #[wincode(with = "DiscardSeq<(Pubkey, InterfaceStake), BincodeLen>")]
+    _stake_delegations: Vec<(Pubkey, InterfaceStake)>,
     _unused: u64,
     epoch: Epoch,
     stake_history: StakeHistory,
@@ -512,44 +503,12 @@ impl From<DeserializableEpochStakes> for EpochStakes {
     }
 }
 
-/// Snapshot epoch stakes contain delegations, but the main EpochStakes no longer uses them.
-/// This fn does custom deserialization to visit-and-ignore the delegations,
-/// avoiding the need to construct an expensive imbl::HashMap.
-fn deserialize_and_ignore_stake_delegations<'de, D>(
-    deserializer: D,
-) -> Result<Vec<(Pubkey, Stake)>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    struct IgnoredStakeDelegationsVisitor;
-
-    impl<'de> Visitor<'de> for IgnoredStakeDelegationsVisitor {
-        type Value = Vec<(Pubkey, Stake)>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("a sequence of serialized stake delegations")
-        }
-
-        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-        where
-            A: SeqAccess<'de>,
-        {
-            while seq.next_element::<(Pubkey, Stake)>()?.is_some() {
-                // nothing to do here, ignore the delegations
-            }
-            Ok(Vec::new())
-        }
-    }
-
-    deserializer.deserialize_seq(IgnoredStakeDelegationsVisitor)
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use {
         super::*,
         crate::{
-            serde_snapshot::deserialize_wincode_from, stake_account::StakeAccount, stakes::Stakes,
+            serde_snapshot::BANK_SNAPSHOT_CONFIG, stake_account::StakeAccount, stakes::Stakes,
         },
         solana_account::AccountSharedData,
         solana_bls_signatures::keypair::Keypair as BLSKeypair,
@@ -740,13 +699,16 @@ pub(crate) mod tests {
         });
         let epoch_stakes = VersionedEpochStakes::new_for_tests(epoch_vote_accounts.clone(), 0);
         let bls_pubkey_to_rank_map = epoch_stakes.bls_pubkey_to_rank_map();
+        for (rank, entry) in bls_pubkey_to_rank_map.iter() {
+            assert_eq!(
+                bls_pubkey_to_rank_map.get_rank_for_vote_pubkey(&entry.vote_account_pubkey),
+                Some(&rank),
+            );
+        }
         let expected_num_vote_accounts = num_vote_accounts;
         assert_eq!(bls_pubkey_to_rank_map.len(), expected_num_vote_accounts);
-        let expected_total_stake = epoch_stakes.total_stake();
-        assert_eq!(
-            bls_pubkey_to_rank_map.total_stake().get(),
-            expected_total_stake
-        );
+        let expected_total_stake = NonZeroStake::new(epoch_stakes.total_stake()).unwrap();
+        assert_eq!(bls_pubkey_to_rank_map.total_stake(), expected_total_stake);
         for expected_rank in 0..bls_pubkey_to_rank_map.len() {
             let expected_entry = bls_pubkey_to_rank_map
                 .get_pubkey_stake_entry(expected_rank)
@@ -924,7 +886,7 @@ pub(crate) mod tests {
         let rank_map = BLSPubkeyToRankMap::new(&epoch_vote_accounts);
 
         assert_eq!(rank_map.len(), 3);
-        assert_eq!(rank_map.total_stake().get(), 250);
+        assert_eq!(rank_map.total_stake(), NonZeroStake::new(250).unwrap());
         for vote_pubkey in [
             duplicate_bls_vote_pubkey,
             duplicate_bls_vote_pubkey_2,
@@ -958,7 +920,7 @@ pub(crate) mod tests {
     #[test]
     fn test_versioned_epoch_stakes_does_not_serialize_delegations() {
         // test-only types to get the serialized EpochStakes that still have stake delegations
-        #[derive(Deserialize)]
+        #[derive(SchemaRead)]
         enum SerializedVersionedEpochStakes {
             Current {
                 stakes: SerializedEpochStakes,
@@ -967,10 +929,10 @@ pub(crate) mod tests {
                 epoch_authorized_voters: EpochAuthorizedVoters,
             },
         }
-        #[derive(Deserialize)]
+        #[derive(SchemaRead)]
         struct SerializedEpochStakes {
             vote_accounts: VoteAccounts,
-            stake_delegations: Vec<(Pubkey, Stake)>,
+            stake_delegations: Vec<(Pubkey, InterfaceStake)>,
             unused: u64,
             epoch: Epoch,
             stake_history: StakeHistory,
@@ -1006,9 +968,9 @@ pub(crate) mod tests {
             delegated_amount,
         );
 
-        let serialized_bytes = bincode::serialize(&epoch_stakes).unwrap();
+        let serialized_bytes = wincode::serialize(&epoch_stakes).unwrap();
         let serialized_epoch_stakes: SerializedVersionedEpochStakes =
-            bincode::deserialize(&serialized_bytes).unwrap();
+            wincode::deserialize(&serialized_bytes).unwrap();
         match serialized_epoch_stakes {
             SerializedVersionedEpochStakes::Current {
                 stakes,
@@ -1031,8 +993,9 @@ pub(crate) mod tests {
         }
 
         let deserialized_epoch_stakes: VersionedEpochStakes =
-            deserialize_wincode_from::<_, DeserializableVersionedEpochStakes>(
-                std::io::Cursor::new(&serialized_bytes),
+            wincode::config::deserialize::<DeserializableVersionedEpochStakes, _>(
+                &serialized_bytes,
+                BANK_SNAPSHOT_CONFIG,
             )
             .unwrap()
             .into();

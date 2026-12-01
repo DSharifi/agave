@@ -2,11 +2,13 @@ use {
     crate::{
         cli::{CliCommand, CliCommandInfo, CliConfig, CliError, ProcessResult},
         feature::get_feature_activation_epoch,
+        json::json_encode_transaction,
     },
     agave_votor_messages::wire::WireBlockCertMessage,
     clap::{App, AppSettings, Arg, ArgMatches, SubCommand, value_t, value_t_or_exit},
     console::style,
     serde::{Deserialize, Serialize},
+    solana_account::state_traits::StateMutWincode as _,
     solana_clap_utils::{input_parsers::*, input_validators::*},
     solana_cli_output::{
         cli_clientid::CliClientId,
@@ -32,8 +34,8 @@ use {
         client_error::ErrorKind as ClientErrorKind,
         config::{
             RpcAccountInfoConfig, RpcBlockConfig, RpcGetVoteAccountsConfig,
-            RpcLargestAccountsConfig, RpcLargestAccountsFilter, RpcProgramAccountsConfig,
-            RpcTransactionConfig, RpcTransactionLogsConfig, RpcTransactionLogsFilter,
+            RpcLeaderScheduleConfig, RpcProgramAccountsConfig, RpcTransactionConfig,
+            RpcTransactionLogsConfig, RpcTransactionLogsFilter,
         },
         filter::{Memcmp, RpcFilterType},
         request::DELINQUENT_VALIDATOR_SLOT_DISTANCE,
@@ -46,8 +48,8 @@ use {
     solana_stake_history::StakeHistory,
     solana_stake_interface::{self as stake, state::StakeStateV2},
     solana_system_interface::MAX_PERMITTED_DATA_LENGTH,
-    solana_transaction_status::{
-        EncodableWithMeta, EncodedConfirmedTransactionWithStatusMeta, UiTransactionEncoding,
+    solana_transaction_status_client_types::{
+        EncodedConfirmedTransactionWithStatusMeta, UiTransactionEncoding,
     },
     solana_vote_program::vote_state::VoteStateV4,
     std::{
@@ -57,7 +59,7 @@ use {
         rc::Rc,
         str::FromStr,
         sync::{
-            Arc,
+            Arc, LazyLock,
             atomic::{AtomicBool, Ordering},
         },
         thread::sleep,
@@ -67,6 +69,13 @@ use {
 };
 
 const DEFAULT_RPC_PORT_STR: &str = "8899";
+
+static DELINQUENT_SLOT_DISTANCE_HELP: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "Minimum slot distance from the tip to consider a validator delinquent [default: \
+         {DELINQUENT_VALIDATOR_SLOT_DISTANCE}]"
+    )
+});
 
 pub trait ClusterQuerySubCommands {
     fn cluster_query_subcommands(self) -> Self;
@@ -185,6 +194,14 @@ impl ClusterQuerySubCommands for App<'_, '_> {
                         .value_name("EPOCH")
                         .validator(is_epoch)
                         .help("Epoch to show leader schedule for [default: current]"),
+                )
+                .arg(
+                    Arg::with_name("key_by_vote_account")
+                        .long("key-by-vote-account")
+                        .takes_value(false)
+                        .help(
+                            "Show each slot's leader by vote account instead of validator identity",
+                        ),
                 ),
         )
         .subcommand(
@@ -209,33 +226,6 @@ impl ClusterQuerySubCommands for App<'_, '_> {
         )
         .subcommand(SubCommand::with_name("block-height").about("Get current block height"))
         .subcommand(SubCommand::with_name("epoch").about("Get current epoch"))
-        .subcommand(
-            SubCommand::with_name("largest-accounts")
-                .about("Get addresses of largest cluster accounts")
-                .arg(
-                    Arg::with_name("circulating")
-                        .long("circulating")
-                        .takes_value(false)
-                        .help("Filter address list to only circulating accounts"),
-                )
-                .arg(
-                    Arg::with_name("non_circulating")
-                        .long("non-circulating")
-                        .takes_value(false)
-                        .conflicts_with("circulating")
-                        .help("Filter address list to only non-circulating accounts"),
-                ),
-        )
-        .subcommand(
-            SubCommand::with_name("supply")
-                .about("Get information about the cluster supply of SOL")
-                .arg(
-                    Arg::with_name("print_accounts")
-                        .long("print-accounts")
-                        .takes_value(false)
-                        .help("Print list of non-circulating account addresses"),
-                ),
-        )
         .subcommand(
             SubCommand::with_name("total-supply")
                 .about("Get total number of SOL")
@@ -370,12 +360,7 @@ impl ClusterQuerySubCommands for App<'_, '_> {
                         .takes_value(true)
                         .value_name("SLOT_DISTANCE")
                         .validator(is_slot)
-                        .help(concatcp!(
-                            "Minimum slot distance from the tip to consider a validator \
-                             delinquent [default: ",
-                            DELINQUENT_VALIDATOR_SLOT_DISTANCE,
-                            "]",
-                        )),
+                        .help(DELINQUENT_SLOT_DISTANCE_HELP.as_str()),
                 ),
         )
         .subcommand(
@@ -529,26 +514,6 @@ pub fn parse_get_slot(_matches: &ArgMatches<'_>) -> Result<CliCommandInfo, CliEr
 
 pub fn parse_get_block_height(_matches: &ArgMatches<'_>) -> Result<CliCommandInfo, CliError> {
     Ok(CliCommandInfo::without_signers(CliCommand::GetBlockHeight))
-}
-
-pub fn parse_largest_accounts(matches: &ArgMatches<'_>) -> Result<CliCommandInfo, CliError> {
-    let filter = if matches.is_present("circulating") {
-        Some(RpcLargestAccountsFilter::Circulating)
-    } else if matches.is_present("non_circulating") {
-        Some(RpcLargestAccountsFilter::NonCirculating)
-    } else {
-        None
-    };
-    Ok(CliCommandInfo::without_signers(
-        CliCommand::LargestAccounts { filter },
-    ))
-}
-
-pub fn parse_supply(matches: &ArgMatches<'_>) -> Result<CliCommandInfo, CliError> {
-    let print_accounts = matches.is_present("print_accounts");
-    Ok(CliCommandInfo::without_signers(CliCommand::Supply {
-        print_accounts,
-    }))
 }
 
 pub fn parse_total_supply(_matches: &ArgMatches<'_>) -> Result<CliCommandInfo, CliError> {
@@ -909,7 +874,7 @@ pub async fn process_cluster_date(rpc_client: &RpcClient, config: &CliConfig<'_>
         .get_account_with_commitment(&sysvar::clock::id(), config.commitment)
         .await?;
     if let Some(clock_account) = result.value {
-        let clock: Clock = wincode::deserialize(&clock_account.data).map_err(|_| {
+        let clock: Clock = clock_account.state().map_err(|_| {
             CliError::RpcRequestError("Failed to deserialize clock sysvar".to_string())
         })?;
         let block_time = CliBlockTime {
@@ -942,8 +907,12 @@ pub async fn process_first_available_block(rpc_client: &RpcClient) -> ProcessRes
 
 pub fn parse_leader_schedule(matches: &ArgMatches<'_>) -> Result<CliCommandInfo, CliError> {
     let epoch = value_of(matches, "epoch");
+    let key_by_vote_account = matches.is_present("key_by_vote_account");
     Ok(CliCommandInfo::without_signers(
-        CliCommand::LeaderSchedule { epoch },
+        CliCommand::LeaderSchedule {
+            epoch,
+            key_by_vote_account,
+        },
     ))
 }
 
@@ -951,6 +920,7 @@ pub async fn process_leader_schedule(
     rpc_client: &RpcClient,
     config: &CliConfig<'_>,
     epoch: Option<Epoch>,
+    key_by_vote_account: bool,
 ) -> ProcessResult {
     let epoch_info = rpc_client.get_epoch_info().await?;
     let epoch = epoch.unwrap_or(epoch_info.epoch);
@@ -962,7 +932,14 @@ pub async fn process_leader_schedule(
     let first_slot_in_epoch = epoch_schedule.get_first_slot_in_epoch(epoch);
 
     let leader_schedule = rpc_client
-        .get_leader_schedule(Some(first_slot_in_epoch))
+        .get_leader_schedule_with_config(
+            Some(first_slot_in_epoch),
+            RpcLeaderScheduleConfig {
+                key_by_vote_account: key_by_vote_account.then_some(true),
+                commitment: Some(rpc_client.commitment()),
+                ..RpcLeaderScheduleConfig::default()
+            },
+        )
         .await?;
     if leader_schedule.is_none() {
         return Err(
@@ -1108,7 +1085,7 @@ pub async fn process_get_ag_genesis_info(
             CliAgGenesisInfo::Ag(CliAgGenesisInfoPayload {
                 epoch,
                 slot: block.slot,
-                block_id: block.block_id,
+                block_id: block.block_id.to_hash(),
                 bitvec,
                 signature: signature.signature,
             })
@@ -1257,7 +1234,8 @@ pub async fn process_show_block_production(
         .value
         .unwrap();
 
-    let slot_history: SlotHistory = wincode::deserialize(&slot_history_account.data)
+    let slot_history: SlotHistory = slot_history_account
+        .state()
         .map_err(|_| CliError::RpcRequestError("Failed to deserialize slot history".to_string()))?;
 
     let (confirmed_blocks, start_slot) =
@@ -1401,34 +1379,6 @@ pub async fn process_show_block_production(
     Ok(config.output_format.formatted_string(&block_production))
 }
 
-pub async fn process_largest_accounts(
-    rpc_client: &RpcClient,
-    config: &CliConfig<'_>,
-    filter: Option<RpcLargestAccountsFilter>,
-) -> ProcessResult {
-    let accounts = rpc_client
-        .get_largest_accounts_with_config(RpcLargestAccountsConfig {
-            commitment: Some(config.commitment),
-            filter,
-            sort_results: None,
-        })
-        .await?
-        .value;
-    let largest_accounts = CliAccountBalances { accounts };
-    Ok(config.output_format.formatted_string(&largest_accounts))
-}
-
-pub async fn process_supply(
-    rpc_client: &RpcClient,
-    config: &CliConfig<'_>,
-    print_accounts: bool,
-) -> ProcessResult {
-    let supply_response = rpc_client.supply().await?;
-    let mut supply: CliSupply = supply_response.value.into();
-    supply.print_accounts = print_accounts;
-    Ok(config.output_format.formatted_string(&supply))
-}
-
 pub async fn process_total_supply(
     rpc_client: &RpcClient,
     _config: &CliConfig<'_>,
@@ -1453,16 +1403,9 @@ pub fn parse_logs(
     wallet_manager: &mut Option<Rc<RemoteWalletManager>>,
 ) -> Result<CliCommandInfo, CliError> {
     let address = pubkey_of_signer(matches, "address", wallet_manager)?;
-    let include_votes = matches.is_present("include_votes");
 
     let filter = match address {
-        None => {
-            if include_votes {
-                RpcTransactionLogsFilter::AllWithVotes
-            } else {
-                RpcTransactionLogsFilter::All
-            }
-        }
+        None => RpcTransactionLogsFilter::All,
         Some(address) => RpcTransactionLogsFilter::Mentions(vec![address.to_string()]),
     };
 
@@ -1474,7 +1417,6 @@ pub fn process_logs(config: &CliConfig, filter: &RpcTransactionLogsFilter) -> Pr
         "Streaming transaction logs{}. {:?} commitment",
         match filter {
             RpcTransactionLogsFilter::All => "".into(),
-            RpcTransactionLogsFilter::AllWithVotes => " (including votes)".into(),
             RpcTransactionLogsFilter::Mentions(addresses) =>
                 format!(" mentioning {}", addresses.join(",")),
         },
@@ -1666,7 +1608,7 @@ pub async fn process_show_stakes(
 
     let mut program_accounts_config = RpcProgramAccountsConfig {
         account_config: RpcAccountInfoConfig {
-            encoding: Some(solana_account_decoder::UiAccountEncoding::Base64),
+            encoding: Some(solana_account_decoder_client_types::UiAccountEncoding::Base64),
             ..RpcAccountInfoConfig::default()
         },
         ..RpcProgramAccountsConfig::default()
@@ -1702,13 +1644,13 @@ pub async fn process_show_stakes(
     let stake_history_account = rpc_client.get_account(&stake_history::id()).await?;
     let clock_account = rpc_client.get_account(&sysvar::clock::id()).await?;
     let rent_account = rpc_client.get_account(&sysvar::rent::id()).await?;
-    let clock: Clock = wincode::deserialize(&clock_account.data)
+    let clock: Clock = clock_account
+        .state()
         .map_err(|_| CliError::RpcRequestError("Failed to deserialize clock sysvar".to_string()))?;
     let rent: Rent = wincode::deserialize(&rent_account.data)?;
-    let stake_history: StakeHistory =
-        wincode::deserialize(&stake_history_account.data).map_err(|_| {
-            CliError::RpcRequestError("Failed to deserialize stake history".to_string())
-        })?;
+    let stake_history: StakeHistory = stake_history_account.state().map_err(|_| {
+        CliError::RpcRequestError("Failed to deserialize stake history".to_string())
+    })?;
     let new_rate_activation_epoch = get_feature_activation_epoch(
         rpc_client,
         &agave_feature_set::reduce_stake_warmup_cooldown::id(),
@@ -1722,7 +1664,7 @@ pub async fn process_show_stakes(
             "It should be impossible at this point for the account data not to be decodable. \
              Ensure that the account was fetched using a binary encoding.",
         );
-        if let Ok(stake_state) = wincode::deserialize::<StakeStateV2>(&stake_account.data) {
+        if let Ok(stake_state) = stake_account.state() {
             let rent_exempt_balance = rent.minimum_balance(stake_account.data.len()).max(1);
 
             match stake_state {
@@ -2046,7 +1988,7 @@ pub async fn process_transaction_history(
 
                         let decoded_transaction =
                             transaction_with_meta.transaction.decode().unwrap();
-                        let json_transaction = decoded_transaction.json_encode();
+                        let json_transaction = json_encode_transaction(&decoded_transaction);
 
                         transaction = Some(CliTransaction {
                             transaction: json_transaction,
@@ -2233,6 +2175,32 @@ mod tests {
         assert_eq!(
             parse_command(&test_get_epoch_info, &default_signer, &mut None).unwrap(),
             CliCommandInfo::without_signers(CliCommand::GetEpochInfo)
+        );
+
+        let test_leader_schedule = test_commands
+            .clone()
+            .get_matches_from(vec!["test", "leader-schedule"]);
+        assert_eq!(
+            parse_command(&test_leader_schedule, &default_signer, &mut None).unwrap(),
+            CliCommandInfo::without_signers(CliCommand::LeaderSchedule {
+                epoch: None,
+                key_by_vote_account: false,
+            })
+        );
+
+        let test_leader_schedule = test_commands.clone().get_matches_from(vec![
+            "test",
+            "leader-schedule",
+            "--epoch",
+            "42",
+            "--key-by-vote-account",
+        ]);
+        assert_eq!(
+            parse_command(&test_leader_schedule, &default_signer, &mut None).unwrap(),
+            CliCommandInfo::without_signers(CliCommand::LeaderSchedule {
+                epoch: Some(42),
+                key_by_vote_account: true,
+            })
         );
 
         let test_get_genesis_hash = test_commands
