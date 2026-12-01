@@ -204,7 +204,7 @@ agave-event-system-derive = "0.3.0"
 agave-feature-set = { path = "feature-set", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 agave-fs = { path = "fs", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 agave-geyser-plugin-host = { path = "geyser-plugin-host", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
-agave-geyser-plugin-interface = "=8.0.0"
+agave-geyser-plugin-interface = "=9.0.0"
 agave-io-uring = { path = "io-uring", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 agave-jemalloc = { path = "jemalloc", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 agave-logger = { path = "logger", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
@@ -218,7 +218,7 @@ agave-scheduler-handshake = "10.0.0"
 agave-scheduling-utils = { path = "scheduling-utils", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 agave-shred-wire-format = { path = "shred/wire-format", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 agave-snapshots = { path = "snapshots", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
-agave-transaction-view = "10.1.0"
+agave-transaction-view = "11.0.0"
 agave-votor = { path = "votor", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 agave-votor-messages = { path = "votor-messages", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 agave-votor-transport = { path = "votor-transport", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
@@ -386,7 +386,7 @@ solana-clap-v3-utils = { path = "clap-v3-utils", version = "=5.0.0-alpha.1", fea
 solana-cli-config = { path = "cli-config", version = "=5.0.0-alpha.1" }
 solana-cli-output = { path = "cli-output", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 solana-client = { path = "client", version = "=5.0.0-alpha.1" }
-solana-client-traits = "6.0.1"
+solana-client-traits = "7.0.0"
 solana-clock = "4.0.0"
 solana-cluster-type = "3.2.1"
 solana-commitment-config = "3.1.1"
@@ -440,7 +440,7 @@ solana-loader-v3-interface = "9.0.0"
 solana-loader-v4-interface = "3.1.0"
 solana-measure = { path = "measure", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 solana-merkle-tree = { path = "merkle-tree", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
-solana-message = "6.0.0"
+solana-message = "7.0.0"
 solana-metrics = { path = "metrics", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 solana-msg = "3.1.0"
 solana-native-token = "3.0.0"
@@ -512,12 +512,12 @@ solana-svm-feature-set = { path = "svm-feature-set", version = "=5.0.0-alpha.1",
 solana-svm-log-collector = { path = "svm-log-collector", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 solana-svm-measure = { path = "svm-measure", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 solana-svm-timings = { path = "svm-timings", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
-solana-svm-transaction = "8.0.0"
+solana-svm-transaction = "9.0.0"
 solana-svm-type-overrides = { path = "svm-type-overrides", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 solana-syscalls = { path = "syscalls", version = "=5.0.0-alpha.1", default-features = false, features = ["agave-unstable-api"] }
 solana-system-interface = { version = "3.3.0", features = ["alloc", "serde", "wincode"] }
 solana-system-program = { path = "programs/system", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
-solana-system-transaction = "6.0.1"
+solana-system-transaction = "7.0.0"
 solana-sysvar = "5.0.0"
 solana-sysvar-id = "3.1.0"
 solana-test-validator = { path = "test-validator", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
@@ -525,7 +525,7 @@ solana-time-utils = "3.0.0"
 solana-tls-utils = { path = "tls-utils", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 solana-tpu-client = { path = "tpu-client", version = "=5.0.0-alpha.1", default-features = false, features = ["agave-unstable-api"] }
 solana-tpu-client-next = { path = "tpu-client-next", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
-solana-transaction = "6.0.0"
+solana-transaction = "7.0.0"
 solana-transaction-context = { path = "transaction-context", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 solana-transaction-error = "4.1.0"
 solana-transaction-status = { path = "transaction-status", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }

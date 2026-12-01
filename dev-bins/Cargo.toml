@@ -42,7 +42,7 @@ agave-logger = { path = "../logger", version = "=5.0.0-alpha.1", features = ["ag
 agave-reserved-account-keys = { path = "../reserved-account-keys", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 agave-shred-wire-format = { path = "../shred/wire-format", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 agave-snapshots = { path = "../snapshots", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
-agave-transaction-view = "10.0.0"
+agave-transaction-view = "11.0.0"
 agave-votor-messages = { path = "../votor-messages", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 ahash = "0.8.11"
 assert_cmd = "2.2.2"
@@ -98,7 +98,7 @@ solana-leader-schedule = { path = "../leader-schedule", version = "=5.0.0-alpha.
 solana-ledger = { path = "../ledger", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 solana-loader-v3-interface = "9.0.0"
 solana-measure = { path = "../measure", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
-solana-message = "6.0.0"
+solana-message = "7.0.0"
 solana-native-token = "3.0.0"
 solana-packet = "4.2.0"
 solana-program-runtime = { path = "../program-runtime", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
@@ -125,14 +125,14 @@ solana-svm-callback = { path = "../svm-callback", version = "=5.0.0-alpha.1", fe
 solana-svm-feature-set = { path = "../svm-feature-set", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 solana-svm-log-collector = { path = "../svm-log-collector", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 solana-svm-timings = { path = "../svm-timings", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
-solana-svm-transaction = "8.0.0"
+solana-svm-transaction = "9.0.0"
 solana-syscalls = { path = "../syscalls", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 solana-system-interface = "3.2"
 solana-system-program = { path = "../programs/system", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
-solana-system-transaction = "6.0.1"
+solana-system-transaction = "7.0.0"
 solana-sysvar = "5.0.0"
 solana-sysvar-id = "3.1.0"
-solana-transaction = "6.0.0"
+solana-transaction = "7.0.0"
 solana-transaction-context = { path = "../transaction-context", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 solana-transaction-error = "4.1.0"
 solana-transaction-status = { path = "../transaction-status", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
