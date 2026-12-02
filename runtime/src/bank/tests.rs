@@ -9550,6 +9550,37 @@ fn test_verify_transactions_tx_v1_size_limit_does_not_relax_legacy_or_v0() {
 }
 
 #[test]
+fn test_v1_transaction_size_checked_before_signatures() {
+    let GenesisConfigInfo {
+        genesis_config,
+        mint_keypair,
+        ..
+    } = create_genesis_config_with_leader(1_000_000, &Pubkey::new_unique(), 1_000_000);
+    let mut bank = Bank::new_for_tests(&genesis_config);
+    let feature = feature_set::increase_tx_v1_size_limit::id();
+    let mut transaction = crate::test_utils::signed_transaction_with_size(
+        TransactionVersion::V1,
+        MAX_V1_TRANSACTION_SIZE_SIMD_0742,
+        &mint_keypair,
+        system_program::id(),
+        bank.last_blockhash(),
+    );
+    transaction.signatures[0] = Signature::default();
+    bank.deactivate_feature(&feature);
+    let view = transaction_view_from_versioned_transaction(transaction.clone()).unwrap();
+    assert_matches!(
+        bank.verify_transaction(view, TransactionVerificationMode::FullVerification),
+        Err(TransactionError::SanitizeFailure),
+    );
+    bank.activate_feature(&feature);
+    let view = transaction_view_from_versioned_transaction(transaction).unwrap();
+    assert_matches!(
+        bank.verify_transaction(view, TransactionVerificationMode::FullVerification),
+        Err(TransactionError::SignatureFailure),
+    );
+}
+
+#[test]
 fn test_verify_transactions_tx_v1_precompile_program_id_index_above_packet_limit() {
     let GenesisConfigInfo { genesis_config, .. } =
         create_genesis_config_with_leader(42, &solana_pubkey::new_rand(), 42);

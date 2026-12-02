@@ -17,7 +17,16 @@ use {
 /// Maximum serialized transaction size for legacy and v0 transactions, in bytes.
 const MAX_LEGACY_AND_V0_TRANSACTION_SIZE: usize = 1232;
 /// Maximum serialized transaction size for v1 transactions, in bytes.
+///
+/// Clusters accept v1 transactions of this size whether or not SIMD-0742 is
+/// active, so code that does not check the feature should use this limit.
 pub const MAX_V1_TRANSACTION_SIZE: usize = 4096;
+/// Maximum serialized transaction size for v1 transactions once SIMD-0742
+/// (`increase_tx_v1_size_limit`) is active, in bytes.
+///
+/// Code that must handle v1 transactions under either feature state sizes to
+/// this limit; the bank enforces the limit that applies to it.
+pub const MAX_V1_TRANSACTION_SIZE_SIMD_0742: usize = 8192;
 const MAX_V1_SIGNATURES: usize = 12;
 const MAX_V1_ACCOUNTS: usize = 96;
 
@@ -61,7 +70,7 @@ pub(crate) fn validate_transaction_limits(
             (MAX_LEGACY_AND_V0_TRANSACTION_SIZE, None, None)
         }
         TransactionVersion::Number(1) => (
-            MAX_V1_TRANSACTION_SIZE,
+            MAX_V1_TRANSACTION_SIZE_SIMD_0742,
             Some(MAX_V1_SIGNATURES),
             Some(MAX_V1_ACCOUNTS),
         ),
@@ -372,7 +381,7 @@ mod tests {
             TransactionVersion::V1,
         ] {
             let max_size = if matches!(version, TransactionVersion::V1) {
-                MAX_V1_TRANSACTION_SIZE
+                MAX_V1_TRANSACTION_SIZE_SIMD_0742
             } else {
                 MAX_LEGACY_AND_V0_TRANSACTION_SIZE
             };

@@ -163,8 +163,10 @@ use {
     solana_pubkey::Pubkey,
     solana_rent::Rent,
     solana_runtime_transaction::{
-        runtime_transaction::RuntimeTransaction, transaction_limits::MAX_V1_TRANSACTION_SIZE,
-        transaction_meta::TransactionConfiguration, transaction_with_meta::TransactionWithMeta,
+        runtime_transaction::RuntimeTransaction,
+        transaction_limits::{MAX_V1_TRANSACTION_SIZE, MAX_V1_TRANSACTION_SIZE_SIMD_0742},
+        transaction_meta::TransactionConfiguration,
+        transaction_with_meta::TransactionWithMeta,
     },
     solana_sdk_ids::{bpf_loader_upgradeable, incinerator, native_loader, system_program},
     solana_sha256_hasher::hashv,
@@ -203,7 +205,7 @@ use {
     solana_transaction::{
         Transaction, TransactionVerificationMode,
         sanitized::{MessageHash, SanitizedTransaction},
-        versioned::VersionedTransaction,
+        versioned::{TransactionVersion as SdkTransactionVersion, VersionedTransaction},
     },
     solana_transaction_context::{
         transaction::TransactionReturnData, transaction_accounts::KeyedAccountSharedData,
@@ -5624,6 +5626,36 @@ impl Bank {
         }
     }
 
+    /// Maximum serialized size of a transaction with `version` at this bank, or `None`
+    /// if the version is not supported.
+    pub fn max_transaction_size(&self, version: SdkTransactionVersion) -> Option<usize> {
+        match version {
+            SdkTransactionVersion::Legacy(_) | SdkTransactionVersion::Number(0) => {
+                Some(PACKET_DATA_SIZE)
+            }
+            SdkTransactionVersion::Number(1) => {
+                if self.feature_set.snapshot().increase_tx_v1_size_limit {
+                    Some(MAX_V1_TRANSACTION_SIZE_SIMD_0742)
+                } else {
+                    Some(MAX_V1_TRANSACTION_SIZE)
+                }
+            }
+            SdkTransactionVersion::Number(_) => None,
+        }
+    }
+
+    /// Check the full serialized transaction against this bank's size limit.
+    pub fn check_transaction_size(
+        &self,
+        version: SdkTransactionVersion,
+        size: usize,
+    ) -> Result<()> {
+        match self.max_transaction_size(version) {
+            Some(max_size) if size <= max_size => Ok(()),
+            _ => Err(TransactionError::SanitizeFailure),
+        }
+    }
+
     /// Verify the transaction signatures, hash and other metadata.
     pub fn verify_transaction<D>(
         &self,
@@ -5633,19 +5665,11 @@ impl Bank {
     where
         D: AsRef<[u8]>,
     {
-        let max_transaction_size = match tx.version() {
-            TransactionVersion::V1 => MAX_V1_TRANSACTION_SIZE,
-            _ => PACKET_DATA_SIZE,
-        };
+        self.check_transaction_size(tx.version().into(), tx.data().len())?;
 
         // WARNING: Any pending features added here most likely must also be checked in
         //          `Bank::resanitize_transaction_minimally`.
         {
-            let size = tx.data().len();
-            if size > max_transaction_size {
-                return Err(TransactionError::SanitizeFailure);
-            }
-
             let sanitized_tx = tx
                 .sanitize()
                 .map_err(|_| TransactionError::SanitizeFailure)?;
