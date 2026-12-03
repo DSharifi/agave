@@ -21,9 +21,7 @@ use {
             signature_verification, transaction_check, transaction_execution,
         },
     },
-    agave_scheduling_utils::thread_aware_account_locks::{
-        MAX_THREADS, ThreadAwareAccountLocks, ThreadSet,
-    },
+    agave_scheduling_utils::thread_aware_account_locks::{ThreadAwareAccountLocks, ThreadSet},
     ahash::AHashSet,
     crossbeam_channel::{Receiver, RecvError, Sender, TrySendError, bounded, never, select},
     solana_accounts_db::bank_id::BankId,
@@ -128,10 +126,6 @@ impl BlockVerificationScheduler {
             transaction_check_request_consumer,
             transaction_check_response_sender,
         ) = TransactionCheckQueue::new(scheduler_config.max_transaction_checks_in_flight);
-        assert!(
-            scheduler_config.num_transaction_execution_workers.get() <= MAX_THREADS,
-            "the account locks of a block track at most {MAX_THREADS} execution workers"
-        );
         let (
             transaction_execution_queues,
             transaction_execution_request_consumers,
