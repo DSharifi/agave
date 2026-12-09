@@ -22,7 +22,7 @@ use {
         },
     },
     agave_scheduling_utils::thread_aware_account_locks::{ThreadAwareAccountLocks, ThreadSet},
-    ahash::AHashSet,
+    ahash::AHashMap,
     crossbeam_channel::{Receiver, RecvError, Sender, TrySendError, bounded, never, select},
     solana_accounts_db::bank_id::BankId,
     solana_clock::Slot,
@@ -873,32 +873,43 @@ enum TransactionExecutionState {
     SentForExecution,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AccountAccess {
+    // ordered by strength for partialord derives
+    Read,
+    Write,
+}
+
 /// The accounts of the transactions of a block that are held back from execution.
 #[derive(Default)]
 struct UnschedulableAccounts {
-    read: AHashSet<Pubkey>,
-    written: AHashSet<Pubkey>,
+    access_by_account: AHashMap<Pubkey, AccountAccess>,
 }
 
 impl UnschedulableAccounts {
     fn clear(&mut self) {
-        self.read.clear();
-        self.written.clear();
+        self.access_by_account.clear();
     }
 
     fn conflicts_with(&self, transaction: &ReplayTransaction) -> bool {
         transaction_account_locks(transaction).any(|(account, is_writable)| {
-            self.written.contains(account) || (is_writable && self.read.contains(account))
+            match self.access_by_account.get(account) {
+                None => false,
+                Some(AccountAccess::Read) => is_writable,
+                Some(AccountAccess::Write) => true,
+            }
         })
     }
 
     fn insert(&mut self, transaction: &ReplayTransaction) {
         for (account, is_writable) in transaction_account_locks(transaction) {
-            if is_writable {
-                self.written.insert(*account);
+            let access = if is_writable {
+                AccountAccess::Write
             } else {
-                self.read.insert(*account);
-            }
+                AccountAccess::Read
+            };
+            let held_access = self.access_by_account.entry(*account).or_insert(access);
+            *held_access = (*held_access).max(access);
         }
     }
 }
