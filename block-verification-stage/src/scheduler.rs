@@ -1563,6 +1563,23 @@ mod tests {
         reads: &'static [Pubkey],
     }
 
+    fn transaction_with_accounts(accounts: &TransactionAccounts) -> Transaction {
+        let payer = Keypair::new();
+        let written_accounts = accounts
+            .writes
+            .iter()
+            .map(|account| AccountMeta::new(*account, false));
+        let read_accounts = accounts
+            .reads
+            .iter()
+            .map(|account| AccountMeta::new_readonly(*account, false));
+        let instruction_accounts = written_accounts.chain(read_accounts).collect();
+        let instruction =
+            Instruction::new_with_bytes(Pubkey::new_unique(), &[], instruction_accounts);
+        let message = Message::new(&[instruction], Some(&payer.pubkey()));
+        Transaction::new(&[&payer], message, Hash::default())
+    }
+
     #[test_case(
         &[
             TransactionAccounts { writes: &[A], reads: &[] },
@@ -1654,22 +1671,7 @@ mod tests {
 
         let transactions: Vec<Transaction> = accounts_per_transaction
             .iter()
-            .map(|accounts| {
-                let payer = Keypair::new();
-                let written_accounts = accounts
-                    .writes
-                    .iter()
-                    .map(|account| AccountMeta::new(*account, false));
-                let read_accounts = accounts
-                    .reads
-                    .iter()
-                    .map(|account| AccountMeta::new_readonly(*account, false));
-                let instruction_accounts = written_accounts.chain(read_accounts).collect();
-                let instruction =
-                    Instruction::new_with_bytes(Pubkey::new_unique(), &[], instruction_accounts);
-                let message = Message::new(&[instruction], Some(&payer.pubkey()));
-                Transaction::new(&[&payer], message, Hash::default())
-            })
+            .map(transaction_with_accounts)
             .collect();
 
         scheduler.begin_block(BANK_ID, SLOT, PARENT_BANK_LAST_ENTRY_HASH);
@@ -1704,20 +1706,15 @@ mod tests {
     fn transaction_is_not_sent_for_execution_before_the_earlier_ones_are_checked() {
         let mut scheduler = ManuallyDrivenScheduler::new();
 
-        // The transfers have no account in common.
         let transactions = vec![
-            system_transaction::transfer(
-                &Keypair::new(),
-                &Pubkey::new_unique(),
-                1,
-                Hash::default(),
-            ),
-            system_transaction::transfer(
-                &Keypair::new(),
-                &Pubkey::new_unique(),
-                1,
-                Hash::default(),
-            ),
+            transaction_with_accounts(&TransactionAccounts {
+                writes: &[A],
+                reads: &[],
+            }),
+            transaction_with_accounts(&TransactionAccounts {
+                writes: &[B],
+                reads: &[],
+            }),
         ];
 
         scheduler.begin_block(BANK_ID, SLOT, PARENT_BANK_LAST_ENTRY_HASH);
@@ -1740,7 +1737,7 @@ mod tests {
         assert_eq!(
             requests_in_flight_per_worker,
             [0, 0],
-            "the accounts of the first transfer are unknown until it is checked, so the second \
+            "the accounts of the first transaction are unknown until it is checked, so the second \
              one must wait for its check"
         );
 
