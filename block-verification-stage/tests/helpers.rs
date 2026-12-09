@@ -88,16 +88,6 @@ impl TestBank {
         &self.payer
     }
 
-    /// Returns another payer, with [`PAYER_LAMPORTS`] stored in the bank at `SLOT`.
-    pub fn new_funded_payer(&self) -> Keypair {
-        let payer = Keypair::new();
-        self.bank().store_account(
-            &payer.pubkey(),
-            &AccountSharedData::new(PAYER_LAMPORTS, 0, &system_program::id()),
-        );
-        payer
-    }
-
     pub fn recent_blockhash(&self) -> Hash {
         self.recent_blockhash
     }
