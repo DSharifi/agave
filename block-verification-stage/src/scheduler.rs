@@ -703,12 +703,10 @@ impl BlockVerificationScheduler {
 
             self.unschedulable_accounts.clear();
             let mut num_transactions_scanned: usize = 0;
-            let num_transactions_sent_in_order =
-                block_verification_state.num_transactions_sent_in_order;
             let transaction_execution_states_not_sent = block_verification_state
                 .transaction_execution_states
                 .iter_mut()
-                .skip(num_transactions_sent_in_order);
+                .skip(block_verification_state.num_transactions_sent_in_order);
 
             for transaction_execution_state in transaction_execution_states_not_sent {
                 let scan_limit_is_reached =
@@ -717,17 +715,10 @@ impl BlockVerificationScheduler {
                     break;
                 }
 
-                let previous_transaction_execution_state = mem::replace(
-                    transaction_execution_state,
-                    TransactionExecutionState::SentForExecution,
-                );
-                let transaction = match previous_transaction_execution_state {
+                let transaction = match &*transaction_execution_state {
                     TransactionExecutionState::Checked(transaction) => transaction,
                     TransactionExecutionState::SentForExecution => continue,
-                    TransactionExecutionState::AwaitingCheck => {
-                        *transaction_execution_state = TransactionExecutionState::AwaitingCheck;
-                        break;
-                    }
+                    TransactionExecutionState::AwaitingCheck => break,
                 };
                 num_transactions_scanned = num_transactions_scanned
                     .checked_add(1)
@@ -743,23 +734,29 @@ impl BlockVerificationScheduler {
                         .expect("thread set is non empty")
                 };
                 let conflicts_with_held_back_transaction =
-                    self.unschedulable_accounts.conflicts_with(&transaction);
+                    self.unschedulable_accounts.conflicts_with(transaction);
                 let locked_worker_index = if conflicts_with_held_back_transaction {
                     None
                 } else {
                     block_verification_state
                         .account_locks
                         .try_lock_accounts(
-                            transaction_account_locks(&transaction),
+                            transaction_account_locks(transaction),
                             workers_with_room,
                             select_least_busy_worker,
                         )
                         .ok()
                 };
                 let Some(worker_index) = locked_worker_index else {
-                    self.unschedulable_accounts.insert(&transaction);
-                    *transaction_execution_state = TransactionExecutionState::Checked(transaction);
+                    self.unschedulable_accounts.insert(transaction);
                     continue;
+                };
+
+                let TransactionExecutionState::Checked(transaction) = mem::replace(
+                    transaction_execution_state,
+                    TransactionExecutionState::SentForExecution,
+                ) else {
+                    unreachable!("the transaction execution state is matched as checked above");
                 };
 
                 let progress_tracker = &mut block_verification_state.progress_tracker;
@@ -788,13 +785,13 @@ impl BlockVerificationScheduler {
             let num_transactions_newly_sent_in_order = block_verification_state
                 .transaction_execution_states
                 .iter()
-                .skip(num_transactions_sent_in_order)
+                .skip(block_verification_state.num_transactions_sent_in_order)
                 .take_while(|state| matches!(state, TransactionExecutionState::SentForExecution))
                 .count();
-            block_verification_state.num_transactions_sent_in_order =
-                num_transactions_sent_in_order
-                    .checked_add(num_transactions_newly_sent_in_order)
-                    .expect("the transactions sent are bounded by the transactions of a block");
+            block_verification_state.num_transactions_sent_in_order = block_verification_state
+                .num_transactions_sent_in_order
+                .checked_add(num_transactions_newly_sent_in_order)
+                .expect("the transactions sent are bounded by the transactions of a block");
         }
     }
 
