@@ -5,10 +5,7 @@ use {
     solana_accounts_db::bank_id::BankId,
     solana_clock::Slot,
     solana_runtime::{
-        bank_forks::BankForks,
-        transaction_execution::{
-            TransactionBatchWithIndexes, check_block_cost_limits, execute_batch,
-        },
+        bank_forks::BankForks, transaction_execution::check_block_cost_limits,
         vote_sender_types::ReplayVoteSendType,
     },
     solana_runtime_transaction::runtime_transaction::ReplayTransaction,
@@ -51,16 +48,13 @@ fn execute(
         .filter(|bank| bank.bank_id() == bank_id)
         .ok_or(TransactionExecutionError::BankNotFound)?;
 
-    let batch = TransactionBatchWithIndexes {
-        batch: bank.prepare_unlocked_batch_from_single_tx(transaction),
-        // The indexes are only reported to the transaction status sender, which is not passed.
-        transaction_indexes: vec![],
-    };
     // Execution metrics are not collected yet.
     let mut timings = ExecuteTimings::default();
 
-    let costs = execute_batch(
-        &batch,
+    let cost = solana_runtime::transaction_execution::execute_transaction(
+        transaction,
+        // The index is only reported to the transaction status sender, which is not passed.
+        0,
         &bank,
         None,
         None,
@@ -73,9 +67,6 @@ fn execute(
         None,
     )
     .map_err(TransactionExecutionError::ExecutionFailed)?;
-    let [cost] = costs.as_slice() else {
-        unreachable!("a batch of one transaction has one cost");
-    };
 
     check_block_cost_limits(
         &mut bank.write_cost_tracker().unwrap(),
