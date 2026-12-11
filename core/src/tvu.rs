@@ -45,6 +45,7 @@ use {
     agave_votor_messages::consensus_message::Block,
     agave_votor_transport::{PeerList, endpoint::QuicDatagramEndpoint},
     arc_swap::ArcSwap,
+    block_verification_stage::ReplayBlockVerifier,
     crossbeam_channel::{Receiver, Sender, bounded, unbounded},
     solana_client::connection_cache::ConnectionCache,
     solana_clock::Slot,
@@ -153,6 +154,7 @@ pub struct TvuConfig {
     pub turbine_xdp_sender: Option<TurbineXdpSender>,
     pub repair_xdp_sender: Option<PinnedXdpSender>,
     pub(crate) replay_arena: Option<Arena>,
+    pub block_verifier: Option<Arc<ReplayBlockVerifier>>,
 }
 
 impl Default for TvuConfig {
@@ -170,6 +172,7 @@ impl Default for TvuConfig {
             turbine_xdp_sender: None,
             repair_xdp_sender: None,
             replay_arena: None,
+            block_verifier: None,
         }
     }
 }
@@ -609,6 +612,7 @@ impl Tvu {
             replay_highest_frozen,
             highest_parent_ready,
             replay_arena: tvu_config.replay_arena,
+            block_verifier: tvu_config.block_verifier,
         };
 
         let voting_service = VotingService::new(

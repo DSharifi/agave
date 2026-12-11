@@ -45,6 +45,7 @@ use {
     agave_xdp::transmitter::{Transmitter, TransmitterBuilder, XdpSender},
     anyhow::{Result, anyhow},
     arc_swap::ArcSwap,
+    block_verification_stage::{ReplayBlockVerifier, TransactionExecutionContext},
     crossbeam_channel::{Receiver, bounded, unbounded},
     serde::{Deserialize, Serialize},
     solana_account::{ReadableAccount, WINCODE_CONFIG},
@@ -189,6 +190,7 @@ const WAIT_FOR_SUPERMAJORITY_THRESHOLD_PERCENT: u64 = 80;
 pub enum BlockVerificationMethod {
     #[default]
     UnifiedScheduler,
+    BlockVerificationStage,
 }
 
 impl BlockVerificationMethod {
@@ -715,6 +717,7 @@ pub struct Validator {
     block_creation_loop: BlockCreationLoop,
     tpu: Tpu,
     tvu: Tvu,
+    block_verifier: Option<Arc<ReplayBlockVerifier>>,
     ip_echo_server: Option<solana_net_utils::IpEchoServer>,
     pub cluster_info: Arc<ClusterInfo>,
     pub bank_forks: Arc<RwLock<BankForks>>,
@@ -1167,18 +1170,41 @@ impl Validator {
             )
         });
         let replay_arena = execution_arenas.as_ref().map(|arenas| arenas[0]);
-        let scheduler_pool = DefaultSchedulerPool::new(
-            config.unified_scheduler_handler_threads,
-            config.runtime_config.log_messages_bytes_limit,
-            transaction_status_sender.clone(),
-            Some(replay_vote_sender.clone()),
-            prioritization_fee_cache.clone(),
-            execution_arenas.clone(),
-        );
-        bank_forks
-            .write()
-            .unwrap()
-            .install_scheduler_pool(scheduler_pool);
+        let block_verifier = match config.block_verification_method {
+            BlockVerificationMethod::UnifiedScheduler => {
+                let scheduler_pool = DefaultSchedulerPool::new(
+                    config.unified_scheduler_handler_threads,
+                    config.runtime_config.log_messages_bytes_limit,
+                    transaction_status_sender.clone(),
+                    Some(replay_vote_sender.clone()),
+                    prioritization_fee_cache.clone(),
+                    execution_arenas.clone(),
+                );
+                bank_forks
+                    .write()
+                    .unwrap()
+                    .install_scheduler_pool(scheduler_pool);
+                None
+            }
+            BlockVerificationMethod::BlockVerificationStage => {
+                let scheduler_config = block_verification_stage::SchedulerConfig {
+                    num_transaction_execution_workers: config.replay_transactions_threads,
+                    ..block_verification_stage::SchedulerConfig::default()
+                };
+                let transaction_execution_context = TransactionExecutionContext {
+                    transaction_status_sender: transaction_status_sender.clone(),
+                    log_messages_bytes_limit: config.runtime_config.log_messages_bytes_limit,
+                    prioritization_fee_cache: prioritization_fee_cache.clone(),
+                };
+                let stage = block_verification_stage::run_scheduler(
+                    scheduler_config,
+                    exit.clone(),
+                    bank_forks.clone(),
+                    transaction_execution_context,
+                );
+                Some(Arc::new(ReplayBlockVerifier::new(stage)))
+            }
+        };
 
         let entry_notification_sender = entry_notifier_service
             .as_ref()
@@ -1196,6 +1222,7 @@ impl Validator {
             entry_notification_sender,
             blockstore_root_scan,
             &snapshot_controller,
+            block_verifier.as_deref(),
             config,
             cluster_info.my_shred_version(),
         );
@@ -1752,6 +1779,7 @@ impl Validator {
                 turbine_xdp_sender: turbine_xdp_sender.clone(),
                 repair_xdp_sender,
                 replay_arena,
+                block_verifier: block_verifier.clone(),
             },
             &max_slots,
             block_metadata_notifier,
@@ -1913,6 +1941,7 @@ impl Validator {
             completed_data_sets_service,
             tpu,
             tvu,
+            block_verifier,
             poh_service,
             block_creation_loop,
             poh_recorder,
@@ -2088,6 +2117,9 @@ impl Validator {
         }
         self.tpu.join().expect("tpu");
         self.tvu.join().expect("tvu");
+        if let Some(block_verifier) = self.block_verifier.and_then(Arc::into_inner) {
+            block_verifier.join().expect("block_verification_stage");
+        }
         // TSS can drain safely once its producers have stopped.
         if let Some(transaction_status_service) = self.transaction_status_service {
             transaction_status_service
@@ -2634,6 +2666,7 @@ pub struct ProcessBlockStore<'a> {
     entry_notification_sender: Option<&'a EntryNotifierSender>,
     blockstore_root_scan: Option<BlockstoreRootScan>,
     snapshot_controller: &'a SnapshotController,
+    block_verifier: Option<&'a ReplayBlockVerifier>,
     config: &'a ValidatorConfig,
     tower: Option<Tower>,
     vote_history: Option<VoteHistory>,
@@ -2655,6 +2688,7 @@ impl<'a> ProcessBlockStore<'a> {
         entry_notification_sender: Option<&'a EntryNotifierSender>,
         blockstore_root_scan: BlockstoreRootScan,
         snapshot_controller: &'a SnapshotController,
+        block_verifier: Option<&'a ReplayBlockVerifier>,
         config: &'a ValidatorConfig,
         my_shred_version: u16,
     ) -> Self {
@@ -2671,6 +2705,7 @@ impl<'a> ProcessBlockStore<'a> {
             entry_notification_sender,
             blockstore_root_scan: Some(blockstore_root_scan),
             snapshot_controller,
+            block_verifier,
             config,
             tower: None,
             vote_history: None,
@@ -2716,6 +2751,7 @@ impl<'a> ProcessBlockStore<'a> {
             self.transaction_status_sender,
             self.entry_notification_sender,
             Some(self.snapshot_controller),
+            self.block_verifier,
         )
         .map_err(|err| {
             exit.store(true, Ordering::Relaxed);

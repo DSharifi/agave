@@ -5,6 +5,7 @@ use {
         snapshot_config::{SnapshotConfig, SnapshotUsage},
         snapshot_hash::StartingSnapshotHashes,
     },
+    block_verification_stage::{ReplayBlockVerifier, SchedulerConfig, TransactionExecutionContext},
     clap::{ArgMatches, value_t, value_t_or_exit, values_t_or_exit},
     crossbeam_channel::unbounded,
     log::*,
@@ -407,7 +408,7 @@ pub fn load_and_process_ledger(
     );
     let unified_scheduler_handler_threads =
         value_t!(arg_matches, "unified_scheduler_handler_threads", usize).ok();
-    match block_verification_method {
+    let block_verifier = match block_verification_method {
         BlockVerificationMethod::UnifiedScheduler => {
             let no_replay_vote_sender = None;
             let no_prioritization_fee_cache = None;
@@ -424,8 +425,23 @@ pub fn load_and_process_ledger(
                 .write()
                 .unwrap()
                 .install_scheduler_pool(scheduler_pool);
+            None
         }
-    }
+        BlockVerificationMethod::BlockVerificationStage => {
+            let transaction_execution_context = TransactionExecutionContext {
+                transaction_status_sender: transaction_status_sender.clone(),
+                log_messages_bytes_limit: process_options.runtime_config.log_messages_bytes_limit,
+                prioritization_fee_cache: None,
+            };
+            let stage = block_verification_stage::run_scheduler(
+                SchedulerConfig::default(),
+                exit.clone(),
+                bank_forks.clone(),
+                transaction_execution_context,
+            );
+            Some(ReplayBlockVerifier::new(stage))
+        }
+    };
 
     let (snapshot_request_sender, snapshot_request_receiver) = crossbeam_channel::unbounded();
 
@@ -474,6 +490,7 @@ pub fn load_and_process_ledger(
         transaction_status_sender.as_ref(),
         None, // entry_notification_sender
         Some(&snapshot_controller),
+        block_verifier.as_ref(),
     )
     .map(|_| LoadAndProcessLedgerOutput {
         bank_forks,

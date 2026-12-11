@@ -18,6 +18,10 @@ use {
         certificate::Certificate, consensus_message::BlockId, migration::MigrationStatus,
     },
     agave_worker_pool::{WorkerPool, WorkerPoolConfig},
+    block_verification_stage::{
+        ReplayBlockVerifier,
+        messages::{BlockVerificationOutcome, VerificationFailureReason},
+    },
     bytes::Bytes,
     chrono_humanize::{Accuracy, HumanTime, Tense},
     crossbeam_channel::{Receiver, Sender},
@@ -316,6 +320,12 @@ pub enum BlockstoreProcessorError {
 
     #[error("failed to purge transaction history for slot {0}: {1}")]
     FailedToPurgeTransactionHistory(Slot, #[source] BlockstoreError),
+
+    #[error("block verification stage shut down")]
+    BlockVerificationStageShutdown,
+
+    #[error("block verification ended without a verdict: {0:?}")]
+    BlockVerificationIncomplete(BlockVerificationOutcome),
 }
 
 impl From<BlockComponentProcessorError> for BlockstoreProcessorError {
@@ -428,6 +438,7 @@ pub fn process_blockstore_from_root(
     transaction_status_sender: Option<&TransactionStatusSender>,
     entry_notification_sender: Option<&EntryNotifierSender>,
     snapshot_controller: Option<&SnapshotController>,
+    block_verifier: Option<&ReplayBlockVerifier>,
 ) -> result::Result<(), BlockstoreProcessorError> {
     let (start_slot, start_slot_hash) = {
         // Starting slot must be a root, and thus has no parents
@@ -481,6 +492,7 @@ pub fn process_blockstore_from_root(
             &start_slot_meta,
             blockstore,
             &replay_verification_worker_pool,
+            block_verifier,
             leader_schedule_cache,
             opts,
             transaction_status_sender,
@@ -598,6 +610,7 @@ fn confirm_full_slot(
     bank: &BankWithScheduler,
     shred_version: u16,
     replay_verification_worker_pool: &ReplayVerificationWorkerPool,
+    block_verifier: Option<&ReplayBlockVerifier>,
     opts: &ProcessOptions,
     progress: &mut ConfirmationProgress,
     entry_notification_sender: Option<&EntryNotifierSender>,
@@ -623,6 +636,7 @@ fn confirm_full_slot(
         bank,
         shred_version,
         replay_verification_worker_pool,
+        block_verifier,
         &mut confirmation_timing,
         progress,
         skip_verification,
@@ -954,6 +968,7 @@ pub struct ConfirmationProgress {
     pub num_shreds: u64,
     pub num_entries: usize,
     pub num_txs: usize,
+    final_tick_hash: Option<Hash>,
     async_verification: Option<AsyncVerificationProgress>,
 }
 
@@ -1419,6 +1434,7 @@ pub fn confirm_slot(
     bank: &BankWithScheduler,
     shred_version: u16,
     replay_verification_worker_pool: &ReplayVerificationWorkerPool,
+    block_verifier: Option<&ReplayBlockVerifier>,
     timing: &mut ConfirmationTiming,
     progress: &mut ConfirmationProgress,
     skip_verification: bool,
@@ -1504,6 +1520,7 @@ pub fn confirm_slot(
                 confirm_slot_entries(
                     bank,
                     replay_verification_worker_pool,
+                    block_verifier,
                     (entries, num_shreds as u64, slot_full),
                     timing,
                     progress,
@@ -1575,11 +1592,42 @@ pub fn confirm_slot(
     Ok(())
 }
 
+fn block_verification_result(
+    outcome: BlockVerificationOutcome,
+) -> result::Result<(), BlockstoreProcessorError> {
+    let failure_reason = match outcome {
+        BlockVerificationOutcome::Verified => return Ok(()),
+        BlockVerificationOutcome::VerificationFailed(failure_reason) => failure_reason,
+        outcome @ (BlockVerificationOutcome::Aborted | BlockVerificationOutcome::BankNotFound) => {
+            return Err(BlockstoreProcessorError::BlockVerificationIncomplete(
+                outcome,
+            ));
+        }
+    };
+    let error = match failure_reason {
+        VerificationFailureReason::InvalidEntryHash => {
+            BlockstoreProcessorError::InvalidBlock(BlockError::InvalidEntryHash)
+        }
+        VerificationFailureReason::EntryWithInvalidNumberOfHashes => {
+            BlockstoreProcessorError::InvalidBlock(BlockError::InvalidTickHashCount)
+        }
+        VerificationFailureReason::InvalidSignature => {
+            BlockstoreProcessorError::InvalidTransaction(TransactionError::SignatureFailure)
+        }
+        VerificationFailureReason::InvalidTransaction(error)
+        | VerificationFailureReason::TransactionExecutionFailed(error) => {
+            BlockstoreProcessorError::InvalidTransaction(error)
+        }
+    };
+    Err(error)
+}
+
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
 fn confirm_slot_entries(
     bank: &BankWithScheduler,
     replay_verification_worker_pool: &ReplayVerificationWorkerPool,
+    block_verifier: Option<&ReplayBlockVerifier>,
     slot_entries_load_result: (Vec<EntryView<Bytes>>, u64, bool),
     timing: &mut ConfirmationTiming,
     progress: &mut ConfirmationProgress,
@@ -1666,6 +1714,47 @@ fn confirm_slot_entries(
     }
 
     let last_entry_hash = entries.last().map(|e| e.hash);
+
+    if let Some(block_verifier) = block_verifier {
+        if let Some(outcome) = block_verifier.take_outcome(bank_id) {
+            block_verification_result(outcome)?;
+        }
+
+        let mut replay_timer = Measure::start("replay_elapsed");
+        for tick in entries.iter().filter(|entry| entry.is_tick()) {
+            if bank.is_block_boundary(bank.tick_height() + 1) {
+                progress.final_tick_hash = Some(tick.hash);
+            } else {
+                bank.register_tick(&tick.hash);
+            }
+        }
+        block_verifier
+            .submit_entries(bank_id, slot, progress.last_entry, entries)
+            .map_err(|_| BlockstoreProcessorError::BlockVerificationStageShutdown)?;
+
+        progress.num_shreds += num_shreds;
+        progress.num_entries += num_entries;
+        progress.num_txs += num_txs;
+        if let Some(last_entry_hash) = last_entry_hash {
+            progress.last_entry = last_entry_hash;
+        }
+
+        if slot_full {
+            let outcome = block_verifier
+                .finish(bank_id)
+                .map_err(|_| BlockstoreProcessorError::BlockVerificationStageShutdown)?;
+            block_verification_result(outcome)?;
+            let final_tick_hash = progress
+                .final_tick_hash
+                .take()
+                .expect("verify_ticks() ensures a full slot ends with its final tick");
+            bank.register_tick(&final_tick_hash);
+        }
+        replay_timer.stop();
+        *replay_elapsed += replay_timer.as_us();
+        return Ok(());
+    }
+
     let verify_entries =
         (!skip_verification).then(|| entry::entry_views_to_verification_data(&entries));
 
@@ -1810,6 +1899,7 @@ fn process_bank_0(
         bank0,
         shred_version,
         replay_verification_worker_pool,
+        None,
         opts,
         &mut progress,
         entry_notification_sender,
@@ -2051,6 +2141,7 @@ fn load_frozen_forks(
     start_slot_meta: &SlotMeta,
     blockstore: &Blockstore,
     replay_verification_worker_pool: &ReplayVerificationWorkerPool,
+    block_verifier: Option<&ReplayBlockVerifier>,
     leader_schedule_cache: &LeaderScheduleCache,
     opts: &ProcessOptions,
     transaction_status_sender: Option<&TransactionStatusSender>,
@@ -2149,6 +2240,7 @@ fn load_frozen_forks(
                 &bank,
                 shred_version,
                 replay_verification_worker_pool,
+                block_verifier,
                 opts,
                 &mut progress,
                 transaction_status_sender,
@@ -2161,6 +2253,9 @@ fn load_frozen_forks(
                 let _ = progress.wait_for_all_verification_results(&mut 0, &mut 0);
                 bank.quiesce_transaction_execution();
                 let _ = bank.wait_for_completed_scheduler();
+                if let Some(block_verifier) = block_verifier {
+                    let _ = block_verifier.abort(bank.bank_id());
+                }
 
                 if error.is_alpenglow_migration_transition() {
                     assert!(bank_forks.write().unwrap().remove(bank.slot()).is_some());
@@ -2459,6 +2554,7 @@ pub fn process_single_slot(
     bank: &BankWithScheduler,
     shred_version: u16,
     replay_verification_worker_pool: &ReplayVerificationWorkerPool,
+    block_verifier: Option<&ReplayBlockVerifier>,
     opts: &ProcessOptions,
     progress: &mut ConfirmationProgress,
     transaction_status_sender: Option<&TransactionStatusSender>,
@@ -2494,6 +2590,7 @@ pub fn process_single_slot(
         bank,
         shred_version,
         replay_verification_worker_pool,
+        block_verifier,
         opts,
         progress,
         entry_notification_sender,
@@ -2746,6 +2843,7 @@ pub mod tests {
             None,
             None,
             None, // snapshots are disabled
+            None,
         )
         .unwrap();
 
@@ -4558,6 +4656,7 @@ pub mod tests {
             &bank1,
             compute_shred_version(&genesis_config.hash(), None),
             &replay_verification_worker_pool,
+            None,
             &opts,
             &mut ConfirmationProgress::new(bank0_last_blockhash),
             None,
@@ -4580,6 +4679,7 @@ pub mod tests {
             None,
             None,
             None, // snapshot_controller
+            None,
         )
         .unwrap();
 
@@ -5163,6 +5263,7 @@ pub mod tests {
         let result = confirm_slot_entries(
             &bank,
             &replay_verification_worker_pool,
+            None,
             (entry_views_for_tests(slot_entries), 0, slot_full),
             &mut ConfirmationTiming::default(),
             progress,
@@ -5938,6 +6039,7 @@ pub mod tests {
             &bank1,
             compute_shred_version(&genesis_config.hash(), None),
             &replay_verification_worker_pool,
+            None,
             &mut ConfirmationTiming::default(),
             &mut ConfirmationProgress::new(bank0.last_blockhash()),
             false,
@@ -5974,6 +6076,7 @@ pub mod tests {
             &bank1,
             compute_shred_version(&genesis_config.hash(), None),
             &replay_verification_worker_pool,
+            None,
             &mut ConfirmationTiming::default(),
             &mut ConfirmationProgress::new(bank0.last_blockhash()),
             true,
@@ -6047,6 +6150,7 @@ pub mod tests {
             &bank1,
             compute_shred_version(&genesis_config.hash(), None),
             &replay_verification_worker_pool,
+            None,
             &mut ConfirmationTiming::default(),
             &mut ConfirmationProgress::new(bank0.last_blockhash()),
             true,
@@ -6427,6 +6531,7 @@ pub mod tests {
                 compute_shred_version(&genesis_config.hash(), None),
                 &leader_schedule_cache,
                 &opts,
+                None,
                 None,
                 None,
                 None,

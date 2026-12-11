@@ -48,6 +48,7 @@ use {
         migration::{GENESIS_VOTE_REFRESH, MigrationStatus},
         vote::Vote,
     },
+    block_verification_stage::ReplayBlockVerifier,
     crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, select},
     itertools::Itertools,
     rayon::{ThreadPool, prelude::*},
@@ -282,6 +283,7 @@ struct ProcessActiveBanksContext {
     votor_event_sender: VotorEventSender,
     replay_mode: ForkReplayMode,
     replay_verification_worker_pool: ReplayVerificationWorkerPool,
+    block_verifier: Option<Arc<ReplayBlockVerifier>>,
     migration_status: Arc<MigrationStatus>,
 }
 
@@ -463,6 +465,7 @@ pub struct ReplayStageConfig {
     pub replay_highest_frozen: Arc<ReplayHighestFrozen>,
     pub highest_parent_ready: Arc<RwLock<(Slot, Block)>>,
     pub(crate) replay_arena: Option<Arena>,
+    pub block_verifier: Option<Arc<ReplayBlockVerifier>>,
 }
 
 pub struct ReplaySenders {
@@ -785,6 +788,7 @@ impl ReplayStage {
             replay_highest_frozen,
             highest_parent_ready,
             replay_arena,
+            block_verifier,
         } = config;
 
         let ReplaySenders {
@@ -948,6 +952,7 @@ impl ReplayStage {
                 votor_event_sender: votor_event_sender.clone(),
                 replay_mode,
                 replay_verification_worker_pool,
+                block_verifier: block_verifier.clone(),
                 migration_status: migration_status.clone(),
             };
             let process_bank_forks_context = ProcessBankForksContext {
@@ -3169,11 +3174,12 @@ impl ReplayStage {
         // dead, otherwise `check_slot_agrees_with_cluster()` in `replay_active_banks()` will
         // break. A migration transition is handled synchronously after replay results are
         // processed; enabling Alpenglow purges this interrupted TowerBFT bank.
-        blockstore_processor::confirm_slot(
+        let confirm_result = blockstore_processor::confirm_slot(
             &process_active_banks_context.blockstore,
             bank,
             my_shred_version,
             &process_active_banks_context.replay_verification_worker_pool,
+            process_active_banks_context.block_verifier.as_deref(),
             &mut w_replay_stats,
             &mut w_replay_progress,
             false,
@@ -3184,7 +3190,13 @@ impl ReplayStage {
             Some(finalization_cert_sender),
             false,
             process_active_banks_context.migration_status.as_ref(),
-        )?;
+        );
+        if confirm_result.is_err()
+            && let Some(block_verifier) = &process_active_banks_context.block_verifier
+        {
+            let _ = block_verifier.abort(bank.bank_id());
+        }
+        confirm_result?;
         let tx_count_after = w_replay_progress.num_txs;
         let tx_count = tx_count_after - tx_count_before;
         Ok(tx_count)
@@ -4027,10 +4039,11 @@ impl ReplayStage {
         let replay_stats = bank_progress.replay_stats.clone();
 
         let scheduler_replay_outcome = Self::complete_scheduler_replay(bank, &replay_stats);
-        let is_unified_scheduler_enabled = matches!(
-            scheduler_replay_outcome,
-            SchedulerReplayOutcome::SchedulerReplayCompleted(_)
-        );
+        let is_unified_scheduler_enabled =
+            matches!(
+                scheduler_replay_outcome,
+                SchedulerReplayOutcome::SchedulerReplayCompleted(_)
+            ) || process_active_banks_context.block_verifier.is_some();
         let verify_result = Self::complete_replay_verification(
             &replay_stats,
             &bank_progress.replay_progress,
@@ -4449,6 +4462,10 @@ impl ReplayStage {
         replay_timing: &mut ReplayLoopTiming,
         finalization_cert_sender: &Sender<SmallVec<[Certificate; 2]>>,
     ) -> Result<Vec<Slot>, ReplayStageError> /* completed slots */ {
+        if let Some(block_verifier) = &process_active_banks_context.block_verifier {
+            let bank_forks = process_active_banks_context.bank_forks.read().unwrap();
+            let _ = block_verifier.abort_blocks_not_in(&bank_forks);
+        }
         let bank_replay_result_trackers = Self::prepare_active_banks_for_replay(
             process_active_banks_context,
             progress,

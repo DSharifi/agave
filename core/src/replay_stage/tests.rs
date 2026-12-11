@@ -177,6 +177,7 @@ impl ProcessActiveBanksContext {
             votor_event_sender,
             replay_mode: ForkReplayMode::Serial,
             replay_verification_worker_pool,
+            block_verifier: None,
             migration_status,
         }
     }
@@ -6940,6 +6941,7 @@ fn test_initialize_progress_and_fork_choice_with_duplicates() {
         &bank1,
         shred_version,
         &replay_verification_worker_pool,
+        None,
         &ProcessOptions::default(),
         &mut ConfirmationProgress::new(bank0.last_blockhash()),
         None,
@@ -6963,6 +6965,7 @@ fn test_initialize_progress_and_fork_choice_with_duplicates() {
         None,
         None,
         None, // snapshot_controller
+        None,
     )
     .unwrap();
 
