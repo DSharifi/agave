@@ -11,6 +11,7 @@ use {
 
 mod config;
 mod metrics;
+mod replay_verifier;
 mod scheduler;
 pub(crate) mod utils;
 mod workers;
@@ -19,7 +20,7 @@ pub mod messages;
 pub mod stage;
 
 pub use {
-    config::SchedulerConfig, stage::BlockVerificationStage,
+    config::SchedulerConfig, replay_verifier::ReplayBlockVerifier, stage::BlockVerificationStage,
     workers::transaction_execution::TransactionExecutionContext,
 };
 
