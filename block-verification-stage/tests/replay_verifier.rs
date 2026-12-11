@@ -160,7 +160,7 @@ fn aborting_blocks_not_in_bank_forks_releases_their_slots() {
         .unwrap();
     test_bank.bank_forks().write().unwrap().remove(SLOT);
     verifier
-        .abort_blocks_not_in(&test_bank.bank_forks().read().unwrap())
+        .abort_blocks_not_in(&test_bank.bank_forks())
         .unwrap();
     assert_eq!(verifier.take_outcome(BANK_ID), None);
 

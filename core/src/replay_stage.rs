@@ -4463,8 +4463,7 @@ impl ReplayStage {
         finalization_cert_sender: &Sender<SmallVec<[Certificate; 2]>>,
     ) -> Result<Vec<Slot>, ReplayStageError> /* completed slots */ {
         if let Some(block_verifier) = &process_active_banks_context.block_verifier {
-            let bank_forks = process_active_banks_context.bank_forks.read().unwrap();
-            let _ = block_verifier.abort_blocks_not_in(&bank_forks);
+            let _ = block_verifier.abort_blocks_not_in(&process_active_banks_context.bank_forks);
         }
         let bank_replay_result_trackers = Self::prepare_active_banks_for_replay(
             process_active_banks_context,

@@ -16,7 +16,7 @@ use {
     solana_runtime::bank_forks::BankForks,
     std::{
         collections::HashMap,
-        sync::{Condvar, Mutex, MutexGuard},
+        sync::{Condvar, Mutex, MutexGuard, RwLock},
     },
 };
 
@@ -172,7 +172,12 @@ impl ReplayBlockVerifier {
         };
         blocks.active.insert(bank_id, ActiveBlock { slot, state });
 
-        let (outcome, _blocks) = self.wait_until(blocks, |blocks| blocks.take_finished(bank_id))?;
+        let (outcome, _blocks) = self.wait_until(blocks, |blocks| {
+            if !blocks.active.contains_key(&bank_id) {
+                return Some(BlockVerificationOutcome::Aborted);
+            }
+            blocks.take_finished(bank_id)
+        })?;
         Ok(outcome)
     }
 
@@ -185,19 +190,22 @@ impl ReplayBlockVerifier {
     /// Aborts verification of the blocks whose bank is no longer in `bank_forks`.
     pub fn abort_blocks_not_in(
         &self,
-        bank_forks: &BankForks,
+        bank_forks: &RwLock<BankForks>,
     ) -> Result<(), SchedulerShutdownError> {
         let mut blocks = self.lock_and_record_ready_outcomes();
-        let removed_bank_ids = blocks
-            .active
-            .iter()
-            .filter(|(bank_id, block)| {
-                bank_forks
-                    .get(block.slot)
-                    .is_none_or(|bank| bank.bank_id() != **bank_id)
-            })
-            .map(|(bank_id, _block)| *bank_id)
-            .collect::<Vec<_>>();
+        let removed_bank_ids = {
+            let bank_forks = bank_forks.read().unwrap();
+            blocks
+                .active
+                .iter()
+                .filter(|(bank_id, block)| {
+                    bank_forks
+                        .get(block.slot)
+                        .is_none_or(|bank| bank.bank_id() != **bank_id)
+                })
+                .map(|(bank_id, _block)| *bank_id)
+                .collect::<Vec<_>>()
+        };
         for bank_id in removed_bank_ids {
             Self::abort_block(&mut blocks, bank_id)?;
         }
