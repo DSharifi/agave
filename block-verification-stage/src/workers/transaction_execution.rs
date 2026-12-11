@@ -32,8 +32,8 @@ pub struct TransactionExecutionContext {
 pub(crate) fn execute_transaction(
     bank_forks: &RwLock<BankForks>,
     context: &TransactionExecutionContext,
+    bank_id: BankId,
     TransactionExecutionRequest {
-        bank_id,
         slot,
         transaction_index,
         worker_index,
@@ -49,7 +49,6 @@ pub(crate) fn execute_transaction(
         &transaction,
     );
     TransactionExecutionResponse {
-        bank_id,
         worker_index,
         transaction,
         result,
