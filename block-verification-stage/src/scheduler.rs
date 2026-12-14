@@ -352,14 +352,22 @@ impl BlockVerificationScheduler {
 
     /// Tries to send the [`BlockVerificationToReplayMessage`] for blocks that have a final outcome.
     fn try_flush_completed_blocks(&mut self) -> Result<(), DisconnectedResponseChannel> {
-        self.blocks_in_progress.retain(|block_verification_state| {
-            let Some(verification_status) = block_verification_state.release_outcome() else {
-                return true;
-            };
+        let completed_blocks = self
+            .blocks_in_progress
+            .extract_if(.., |state| state.release_outcome().is_some())
+            .map(|state| {
+                let verification_status = state
+                    .release_outcome()
+                    .expect("extract_if only yields states whose release_outcome() is Some");
+                (state, verification_status)
+            });
+
+        for (block_verification_state, verification_status) in completed_blocks {
+            let num_transactions = block_verification_state.transaction_execution_states.len();
             block_verification_state.metrics.report(
                 block_verification_state.bank_id,
                 block_verification_state.slot,
-                block_verification_state.transaction_execution_states.len(),
+                num_transactions,
                 &verification_status,
             );
             self.buffered_replay_response_messages
@@ -368,8 +376,7 @@ impl BlockVerificationScheduler {
                     bank_id: block_verification_state.bank_id,
                     verification_status,
                 });
-            false
-        });
+        }
 
         while let Some(message) = self.buffered_replay_response_messages.pop_front() {
             match self.replay_message_sender.try_send(message) {

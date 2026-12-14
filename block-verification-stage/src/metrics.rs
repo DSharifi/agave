@@ -35,7 +35,7 @@ impl BlockVerificationMetrics {
     }
 
     pub(crate) fn report(
-        &self,
+        self,
         bank_id: BankId,
         slot: Slot,
         num_transactions: usize,
