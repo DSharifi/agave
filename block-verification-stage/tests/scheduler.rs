@@ -106,28 +106,19 @@ fn session_keeps_its_bank_id_and_slot_in_every_scheduling_state() {
     let started = stage
         .begin_block(VERIFIED_BANK_ID, VERIFIED_SLOT, BOGUS_HASH)
         .unwrap();
-    assert_eq!(
-        (started.bank_id(), started.slot()),
-        (VERIFIED_BANK_ID, VERIFIED_SLOT)
-    );
+    assert_eq!(started.bank_id(), VERIFIED_BANK_ID);
+    assert_eq!(started.slot(), VERIFIED_SLOT);
     let all_entries_submitted = started.notify_all_entries_submitted().unwrap();
-    assert_eq!(
-        (
-            all_entries_submitted.bank_id(),
-            all_entries_submitted.slot()
-        ),
-        (VERIFIED_BANK_ID, VERIFIED_SLOT)
-    );
+    assert_eq!(all_entries_submitted.bank_id(), VERIFIED_BANK_ID);
+    assert_eq!(all_entries_submitted.slot(), VERIFIED_SLOT);
 
     let aborted = stage
         .begin_block(ABORTED_BANK_ID, ABORTED_SLOT, BOGUS_HASH)
         .unwrap()
         .abort_block_verification()
         .unwrap();
-    assert_eq!(
-        (aborted.bank_id(), aborted.slot()),
-        (ABORTED_BANK_ID, ABORTED_SLOT)
-    );
+    assert_eq!(aborted.bank_id(), ABORTED_BANK_ID);
+    assert_eq!(aborted.slot(), ABORTED_SLOT);
 
     shutdown_flag.store(true, Ordering::Relaxed);
     assert_matches!(stage.join(), Ok(()));
