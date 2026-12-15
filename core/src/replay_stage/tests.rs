@@ -80,7 +80,6 @@ use {
     solana_tpu_client::tpu_client::{DEFAULT_TPU_CONNECTION_POOL_SIZE, DEFAULT_VOTE_USE_QUIC},
     solana_transaction_error::TransactionError,
     solana_transaction_status::VersionedTransactionWithStatusMeta,
-    solana_unified_scheduler_pool::DefaultSchedulerPool,
     solana_vote::vote_transaction,
     solana_vote_program::vote_state::{
         self, TowerSync, VoteStateV4, VoteStateVersions, handler::VoteStateHandler,
@@ -89,7 +88,7 @@ use {
         assert_matches,
         fs::remove_dir_all,
         iter,
-        sync::{Arc, Barrier, Mutex, RwLock, atomic::AtomicU64},
+        sync::{Arc, Mutex, RwLock, atomic::AtomicU64},
     },
     tempfile::tempdir,
     test_case::test_case,
@@ -1103,168 +1102,152 @@ impl SlotStatusNotifierInterface for SlotStatusNotifierForTest {
 }
 
 fn make_complete_slot_entries(bank: &BankWithScheduler, txs: Vec<Transaction>) -> Vec<Entry> {
-    let hashes_per_tick = bank.hashes_per_tick().unwrap();
-    let tx_entry = entry::next_entry(&bank.last_blockhash(), hashes_per_tick - 1, txs);
-    let first_tick = entry::next_entry(&tx_entry.hash, 1, vec![]);
-    let prev_hash = first_tick.hash;
-    let mut entries = vec![tx_entry, first_tick];
-    entries.extend(entry::create_ticks(
-        bank.ticks_per_slot() - 1,
-        hashes_per_tick,
-        prev_hash,
-    ));
+    let tx_entry = entry::next_entry(&bank.last_blockhash(), 1, txs);
+    let mut entries = entry::create_ticks(bank.ticks_per_slot(), 1, tx_entry.hash);
+    entries.insert(0, tx_entry);
     entries
 }
 
-enum CompleteBankFailure {
-    ReplayError,
-    VerifyError,
+enum BlockUnderTest {
+    Valid,
+    TransactionExecutionFailure,
+    SignatureVerificationFailure,
 }
 
-fn do_test_dead_slot_on_complete_bank(failure: CompleteBankFailure) {
+fn replay_block_through_block_verification_stage(block: BlockUnderTest) -> (bool, bool) {
     let ReplayBlockstoreComponents {
         blockstore,
         vote_simulator,
         ..
     } = replay_blockstore_components(Some(tr(0)), 1, None);
-    let funded_keypair = vote_simulator
-        .validator_keypairs
+    let VoteSimulator {
+        mut progress,
+        bank_forks,
+        validator_keypairs,
+        ..
+    } = vote_simulator;
+    let funded_keypair = validator_keypairs
         .values()
         .next()
         .unwrap()
         .node_keypair
         .insecure_clone();
-    let bank_forks = vote_simulator.bank_forks;
-    let mut progress = ProgressMap::default();
-    let mut latest_validator_votes_for_frozen_banks = LatestValidatorVotesForFrozenBanks::default();
 
-    let bank = bank_forks.read().unwrap().get(0).unwrap();
-    bank_forks
-        .write()
+    let bank0 = bank_forks.read().unwrap().get(0).unwrap();
+    let bank1 = Bank::new_from_parent(bank0, SlotLeader::default(), 1);
+    bank1.set_hashes_per_tick(None);
+    let bank1 = bank_forks.write().unwrap().insert(bank1);
+    let slot = bank1.slot();
+
+    let recent_blockhash = match block {
+        BlockUnderTest::TransactionExecutionFailure => Hash::new_unique(),
+        BlockUnderTest::Valid | BlockUnderTest::SignatureVerificationFailure => {
+            bank1.last_blockhash()
+        }
+    };
+    let mut tx = system_transaction::transfer(
+        &funded_keypair,
+        &Keypair::new().pubkey(),
+        1,
+        recent_blockhash,
+    );
+    if let BlockUnderTest::SignatureVerificationFailure = block {
+        tx.signatures[0] = Signature::default();
+    }
+    let entries = make_complete_slot_entries(&bank1, vec![tx]);
+    let parent_block_id = blockstore
+        .get_last_shred_merkle_root(bank1.parent_slot())
         .unwrap()
-        .install_scheduler_pool(DefaultSchedulerPool::new_for_verification(
-            None, None, None, None, None,
-        ));
+        .unwrap();
+    let shreds: Vec<_> = Shredder::new(slot, bank1.parent_slot(), 0, 0)
+        .unwrap()
+        .make_merkle_shreds_from_entries(
+            &Keypair::new(),
+            &entries,
+            true, // is_last_in_slot
+            parent_block_id,
+            0, // next_shred_index
+            0, // next_code_index
+            &mut ProcessShredsStats::default(),
+        )
+        .into_iter()
+        .filter(Shred::is_data)
+        .collect();
+    blockstore.insert_shreds(shreds, false).unwrap();
 
-    let child_bank = Bank::new_from_parent(bank, SlotLeader::default(), 1);
-    let bank = bank_forks.write().unwrap().insert(child_bank);
-
-    let slot = bank.slot();
-    let (replay_vote_sender, replay_vote_receiver) = bounded(match failure {
-        CompleteBankFailure::ReplayError => 1024,
-        CompleteBankFailure::VerifyError => 0,
-    });
+    let (replay_vote_sender, _replay_vote_receiver) = bounded(1024);
     let (finalization_cert_sender, _finalization_cert_receiver) = bounded(1024);
     let process_active_banks_context = ProcessActiveBanksContext::new_for_tests(
         bank_forks.clone(),
-        blockstore.clone(),
+        blockstore,
         replay_vote_sender,
     );
-    let replay_vote_message_thread = match failure {
-        CompleteBankFailure::ReplayError => None,
-        CompleteBankFailure::VerifyError => {
-            let start = Arc::new(Barrier::new(2));
-            let thread_start = Arc::clone(&start);
-            let handle = std::thread::spawn(move || {
-                // verification will block sending to replay_vote_sender. We use this to model
-                // getting a verify error after replay has completed.
-                thread_start.wait();
-                // pop until the channel gets closed
-                for _ in replay_vote_receiver {}
-            });
-            Some((start, handle))
-        }
-    };
-    let replay_result = {
-        let bank_progress = progress
-            .entry(slot)
-            .or_insert_with(|| ForkProgress::new(bank.last_blockhash(), None, None, 0, 0));
-        let tx = match failure {
-            CompleteBankFailure::ReplayError => {
-                // trigger a replay error since blockhash is invalid
-                system_transaction::transfer(
-                    &funded_keypair,
-                    &Keypair::new().pubkey(),
-                    1,
-                    Hash::new_unique(),
-                )
-            }
-            CompleteBankFailure::VerifyError => {
-                // trigger an invalid signature error
-                let mut tx = system_transaction::transfer(
-                    &funded_keypair,
-                    &Keypair::new().pubkey(),
-                    1,
-                    bank.last_blockhash(),
-                );
-                tx.signatures[0] = Signature::default();
-                tx
-            }
-        };
-        let entries = make_complete_slot_entries(&bank, vec![tx]);
-        let shreds = entries_to_test_shreds(&entries, slot, bank.parent_slot(), true, 0);
-        blockstore.insert_shreds(shreds, false).unwrap();
-        let cluster_info = cluster_info_for_tests();
-
-        ReplaySlotFromBlockstore {
-            is_slot_dead: false,
-            bank_slot: slot,
-            replay_result: Some(ReplayStage::replay_blockstore_into_bank(
-                cluster_info.my_shred_version(),
-                &process_active_banks_context,
-                &bank,
-                &bank_progress.replay_stats,
-                &bank_progress.replay_progress,
-                &finalization_cert_sender,
-            )),
-        }
-    };
-
-    // the sync path succeeded, we want to hit async failures
-    assert_matches!(replay_result.replay_result, Some(Ok(1)));
-
-    if let Some((start, _handle)) = &replay_vote_message_thread {
-        start.wait();
-    }
-
-    let my_pubkey = Pubkey::default();
-
-    assert!(!process_active_banks_context.blockstore.is_dead(slot));
-    assert!(progress.get(&slot).unwrap().dead_reason.is_none());
-    assert!(!blockstore.is_dead(slot));
-
+    let mut block_verification_sessions =
+        BlockVerificationSessions::new(block_verification_stage::run_scheduler(
+            block_verification_stage::SchedulerConfig::default(),
+            Arc::default(),
+            bank_forks.clone(),
+            block_verification_stage::TransactionExecutionContext::default(),
+        ));
+    let my_shred_version = cluster_info_for_tests().my_shred_version();
+    let mut latest_validator_votes_for_frozen_banks = LatestValidatorVotesForFrozenBanks::default();
     let mut duplicate_slots_to_repair = DuplicateSlotsToRepair::default();
     let mut purge_repair_slot_counter = PurgeRepairSlotCounter::default();
-    ReplayStage::process_replay_results(
-        &process_active_banks_context,
-        &mut progress,
-        &mut latest_validator_votes_for_frozen_banks,
-        &mut duplicate_slots_to_repair,
-        &mut purge_repair_slot_counter,
-        None,
-        &[replay_result],
-        &my_pubkey,
-    )
-    .unwrap();
+    let mut replay_timing = ReplayLoopTiming::default();
+    let mut process_active_banks = |block_verification_sessions: &mut BlockVerificationSessions,
+                                    progress: &mut ProgressMap| {
+        ReplayStage::process_active_banks(
+            my_shred_version,
+            &process_active_banks_context,
+            block_verification_sessions,
+            progress,
+            &mut latest_validator_votes_for_frozen_banks,
+            &mut duplicate_slots_to_repair,
+            &mut purge_repair_slot_counter,
+            None,
+            &Pubkey::default(),
+            &Pubkey::default(),
+            &mut replay_timing,
+            &finalization_cert_sender,
+        )
+        .unwrap()
+    };
 
-    if let Some((_, handle)) = replay_vote_message_thread {
-        // drop the context so replay_vote_sender is dropped and the thread can exit
-        drop(process_active_banks_context);
-        handle.join().unwrap();
+    let mut frozen_slots = process_active_banks(&mut block_verification_sessions, &mut progress);
+    let is_dead = |progress: &ProgressMap| progress.get(&slot).unwrap().dead_reason.is_some();
+    if !frozen_slots.contains(&slot) && !is_dead(&progress) {
+        let outcome = block_verification_sessions
+            .outcome_receiver()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        block_verification_sessions.record_outcome(outcome);
+        frozen_slots = process_active_banks(&mut block_verification_sessions, &mut progress);
     }
 
-    assert!(progress.get(&slot).unwrap().dead_reason.is_some());
-    assert!(blockstore.is_dead(slot));
+    (frozen_slots.contains(&slot), is_dead(&progress))
 }
 
 #[test]
-fn test_dead_slot_on_complete_bank_replay_err() {
-    do_test_dead_slot_on_complete_bank(CompleteBankFailure::ReplayError);
+fn test_valid_block_is_frozen_once_verified() {
+    let (is_frozen, is_dead) = replay_block_through_block_verification_stage(BlockUnderTest::Valid);
+    assert!(is_frozen);
+    assert!(!is_dead);
 }
 
 #[test]
-fn test_dead_slot_on_complete_bank_verify_err() {
-    do_test_dead_slot_on_complete_bank(CompleteBankFailure::VerifyError);
+fn test_dead_slot_on_transaction_execution_failure() {
+    let (is_frozen, is_dead) =
+        replay_block_through_block_verification_stage(BlockUnderTest::TransactionExecutionFailure);
+    assert!(!is_frozen);
+    assert!(is_dead);
+}
+
+#[test]
+fn test_dead_slot_on_signature_verification_failure() {
+    let (is_frozen, is_dead) =
+        replay_block_through_block_verification_stage(BlockUnderTest::SignatureVerificationFailure);
+    assert!(!is_frozen);
+    assert!(is_dead);
 }
 
 #[test]
