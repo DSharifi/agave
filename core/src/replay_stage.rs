@@ -4279,7 +4279,7 @@ impl ReplayStage {
     ) -> Result<Vec<Slot>, ReplayStageError> /* completed slots */ {
         let _ = block_verification_sessions
             .abort_blocks_not_in(&process_active_banks_context.bank_forks);
-        let mut bank_replay_result_trackers = Self::prepare_active_banks_for_replay(
+        let bank_replay_result_trackers = Self::prepare_active_banks_for_replay(
             process_active_banks_context,
             progress,
             my_pubkey,
@@ -4289,29 +4289,8 @@ impl ReplayStage {
             return Ok(vec![]);
         }
 
-        for tracker in &mut bank_replay_result_trackers {
-            let Some(bank_replay_tracker) = &tracker.bank_replay_tracker else {
-                continue;
-            };
-            let bank = &bank_replay_tracker.bank;
-            let Some(outcome) = block_verification_sessions.take_outcome(bank.bank_id()) else {
-                continue;
-            };
-            let completed =
-                blockstore_processor::block_verification_result(outcome).and_then(|()| {
-                    bank_replay_tracker
-                        .replay_progress
-                        .write()
-                        .unwrap()
-                        .complete_verification(bank)
-                });
-            if let Err(err) = completed {
-                tracker.replay_result.replay_result = Some(Err(err));
-                tracker.bank_replay_tracker = None;
-            }
-        }
         // Perform replay execution.
-        let replay_result_vec = Self::replay_active_banks(
+        let mut replay_result_vec = Self::replay_active_banks(
             my_shred_version,
             process_active_banks_context,
             bank_replay_result_trackers,
@@ -4319,31 +4298,31 @@ impl ReplayStage {
             finalization_cert_sender,
         );
 
-        for replay_result in &replay_result_vec {
+        for replay_result in &mut replay_result_vec {
+            if replay_result.is_slot_dead {
+                continue;
+            }
             let bank_slot = replay_result.bank_slot;
             let Some(bank) = process_active_banks_context
                 .bank_forks
                 .read()
                 .unwrap()
-                .get(bank_slot)
+                .get_with_scheduler(bank_slot)
             else {
                 continue;
             };
+            let Some(bank_progress) = progress.get(&bank_slot) else {
+                continue;
+            };
+            let mut replay_progress = bank_progress.replay_progress.write().unwrap();
+
             let sent = match &replay_result.replay_result {
                 Some(Ok(_tx_count)) => {
-                    let Some(bank_progress) = progress.get(&bank_slot) else {
-                        continue;
-                    };
-                    let mut replay_progress = bank_progress.replay_progress.write().unwrap();
                     let entries = replay_progress.take_entries_for_verification();
-                    let parent_bank_last_entry_hash = bank
-                        .parent()
-                        .expect("a replayed bank has a parent")
-                        .last_blockhash();
                     let submitted = block_verification_sessions.submit_entries(
                         bank.bank_id(),
                         bank_slot,
-                        parent_bank_last_entry_hash,
+                        replay_progress.parent_bank_last_entry_hash(),
                         entries,
                     );
                     submitted.and_then(|()| {
@@ -4360,7 +4339,17 @@ impl ReplayStage {
             if sent.is_err() {
                 return Err(ReplayStageError::BlockVerificationStageShutdown);
             }
+
+            let Some(outcome) = block_verification_sessions.take_outcome(bank.bank_id()) else {
+                continue;
+            };
+            let completed = blockstore_processor::block_verification_result(outcome)
+                .and_then(|()| replay_progress.complete_verification(&bank));
+            if let Err(err) = completed {
+                replay_result.replay_result = Some(Err(err));
+            }
         }
+
         // Process replay results.
         Self::process_replay_results(
             process_active_banks_context,
