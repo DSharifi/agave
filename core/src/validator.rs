@@ -185,23 +185,6 @@ use {
 const MAX_COMPLETED_DATA_SETS_IN_CHANNEL: usize = 100_000;
 const WAIT_FOR_SUPERMAJORITY_THRESHOLD_PERCENT: u64 = 80;
 
-#[derive(Clone, EnumCount, EnumIter, EnumString, VariantNames, Default, IntoStaticStr, Display)]
-#[strum(serialize_all = "kebab-case")]
-pub enum BlockVerificationMethod {
-    #[default]
-    UnifiedScheduler,
-}
-
-impl BlockVerificationMethod {
-    pub const fn cli_names() -> &'static [&'static str] {
-        Self::VARIANTS
-    }
-
-    pub fn cli_message() -> &'static str {
-        "Switch transaction scheduling method for verifying ledger entries"
-    }
-}
-
 #[derive(
     Clone,
     Debug,
@@ -392,7 +375,6 @@ pub struct ValidatorConfig {
     pub no_wait_for_vote_to_start_leader: bool,
     pub wait_to_vote_slot: Option<Slot>,
     pub runtime_config: RuntimeConfig,
-    pub block_verification_method: BlockVerificationMethod,
     pub block_production_method: BlockProductionMethod,
     pub block_production_num_workers: NonZeroUsize,
     pub block_production_scheduler_config: SchedulerConfig,
@@ -400,7 +382,6 @@ pub struct ValidatorConfig {
     pub enable_scheduler_bindings: bool,
     pub generator_config: Option<GeneratorConfig>,
     pub use_snapshot_archives_at_startup: UseSnapshotArchivesAtStartup,
-    pub unified_scheduler_handler_threads: Option<usize>,
     pub execution_arenas: Option<usize>,
     pub ip_echo_server_threads: NonZeroUsize,
     pub rayon_global_threads: NonZeroUsize,
@@ -471,7 +452,6 @@ impl ValidatorConfig {
             accounts_db_config: ACCOUNTS_DB_CONFIG_FOR_TESTING,
             wait_to_vote_slot: None,
             runtime_config: RuntimeConfig::default(),
-            block_verification_method: BlockVerificationMethod::default(),
             block_production_method: BlockProductionMethod::default(),
             block_production_num_workers: BankingStage::default_num_workers(),
             block_production_scheduler_config: SchedulerConfig::default(),
@@ -480,7 +460,6 @@ impl ValidatorConfig {
             enable_scheduler_bindings: false,
             generator_config: None,
             use_snapshot_archives_at_startup: UseSnapshotArchivesAtStartup::default(),
-            unified_scheduler_handler_threads: None,
             execution_arenas: None,
             // Fix threadpools to small and reasonable sizes; unit tests should
             // not be creating excessive load and benches can configure more
@@ -1107,8 +1086,8 @@ impl Validator {
             },
         );
         info!(
-            "Using: block-verification-method: {}, block-production-method: {}",
-            config.block_verification_method, config.block_production_method,
+            "Using: block-production-method: {}",
+            config.block_production_method,
         );
 
         let (replay_vote_sender, replay_vote_receiver) = unbounded();
