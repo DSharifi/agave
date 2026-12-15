@@ -276,7 +276,6 @@ name = "agave-jemalloc"
 version = "5.0.0-alpha.0"
 dependencies = [
  "log",
- "solana-metrics",
  "thiserror 2.0.21",
  "tikv-jemalloc-ctl",
  "tikv-jemalloc-sys",
@@ -6635,8 +6634,6 @@ dependencies = [
  "solana-transaction-error",
  "solana-transaction-status",
  "solana-turbine",
- "solana-unified-scheduler-logic",
- "solana-unified-scheduler-pool",
  "solana-validator-exit",
  "solana-version",
  "solana-vote",
@@ -7959,7 +7956,6 @@ dependencies = [
  "solana-transaction-context",
  "solana-transaction-error",
  "solana-transaction-status",
- "solana-unified-scheduler-pool",
  "solana-validator-exit",
  "solana-version",
  "solana-vote",
@@ -8189,7 +8185,6 @@ dependencies = [
  "solana-transaction-error",
  "solana-transaction-status",
  "solana-transaction-status-client-types",
- "solana-unified-scheduler-logic",
  "solana-version",
  "solana-vote",
  "solana-vote-interface",
@@ -9181,44 +9176,6 @@ dependencies = [
  "solana-net-utils",
  "solana-streamer",
  "solana-transaction-error",
-]
-
-[[package]]
-name = "solana-unified-scheduler-logic"
-version = "5.0.0-alpha.0"
-dependencies = [
- "solana-clock",
- "solana-hash",
- "solana-pubkey 4.4.0",
- "solana-runtime-transaction",
- "solana-svm-transaction",
- "static_assertions",
-]
-
-[[package]]
-name = "solana-unified-scheduler-pool"
-version = "5.0.0-alpha.0"
-dependencies = [
- "agave-jemalloc",
- "agave-wake-channel",
- "crossbeam-channel",
- "crossbeam-queue",
- "crossbeam-utils",
- "dashmap",
- "derive_more 2.1.1",
- "log",
- "scopeguard",
- "solana-clock",
- "solana-cost-model",
- "solana-metrics",
- "solana-pubkey 4.4.0",
- "solana-runtime",
- "solana-runtime-transaction",
- "solana-svm",
- "solana-svm-timings",
- "solana-transaction-error",
- "solana-unified-scheduler-logic",
- "static_assertions",
 ]
 
 [[package]]

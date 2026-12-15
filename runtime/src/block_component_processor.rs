@@ -4,7 +4,6 @@ use {
         block_component_processor::vote_reward::{
             CalcVoteRewardUpdateVoteStatesError, calc_vote_rewards_update_vote_states,
         },
-        installed_scheduler_pool::BankWithScheduler,
         leader_schedule_utils::leader_slot_index,
         validated_block_finalization::{
             BlockFinalizationCertError, ValidatedBlockFinalizationCert,
@@ -403,7 +402,7 @@ impl BlockComponentProcessor {
     /// - Once the migration is complete all markers are allowed
     pub fn on_marker(
         &mut self,
-        bank: &BankWithScheduler,
+        bank: &Arc<Bank>,
         parent_bank: Arc<Bank>,
         shred_version: u16,
         marker: VersionedBlockMarker,
@@ -430,7 +429,7 @@ impl BlockComponentProcessor {
                 if markers_fully_enabled || in_migration =>
             {
                 self.on_genesis_cert_block_marker(
-                    bank.clone_without_scheduler(),
+                    bank.clone(),
                     shred_version,
                     genesis_cert_block_marker.into_inner(),
                     migration_status,
@@ -594,7 +593,7 @@ impl BlockComponentProcessor {
     fn on_footer(
         &mut self,
         my_pubkey: &Pubkey,
-        bank: &BankWithScheduler,
+        bank: &Arc<Bank>,
         parent_bank: Arc<Bank>,
         shred_version: u16,
         footer: VersionedBlockFooter,
@@ -1014,16 +1013,8 @@ mod tests {
             skip_reward_cert: None,
             notar_reward_cert: None,
         });
-        let bank_with_scheduler = BankWithScheduler::new_without_scheduler(bank.clone());
         processor
-            .on_footer(
-                &my_pubkey,
-                &bank_with_scheduler,
-                parent,
-                shred_version,
-                footer,
-                None,
-            )
+            .on_footer(&my_pubkey, &bank, parent, shred_version, footer, None)
             .unwrap()
             .apply(&bank)
             .unwrap();
@@ -1084,16 +1075,8 @@ mod tests {
             skip_reward_cert: None,
             notar_reward_cert: None,
         });
-        let bank_with_scheduler = BankWithScheduler::new_without_scheduler(bank.clone());
         processor
-            .on_footer(
-                &my_pubkey,
-                &bank_with_scheduler,
-                parent,
-                shred_version,
-                footer,
-                None,
-            )
+            .on_footer(&my_pubkey, &bank, parent, shred_version, footer, None)
             .unwrap()
             .apply(&bank)
             .unwrap();
@@ -1150,7 +1133,6 @@ mod tests {
             skip_reward_cert: None,
             notar_reward_cert: None,
         });
-        let bank = BankWithScheduler::new_without_scheduler(bank);
         let result = processor.on_footer(&my_pubkey, &bank, parent, shred_version, footer, None);
         if should_pass {
             result.unwrap();
@@ -1188,7 +1170,6 @@ mod tests {
             skip_reward_cert: None,
             notar_reward_cert: None,
         });
-        let bank = BankWithScheduler::new_without_scheduler(bank);
         assert!(matches!(
             processor
                 .on_footer(&my_pubkey, &bank, parent, shred_version, footer, None,)
@@ -1216,7 +1197,6 @@ mod tests {
             skip_reward_cert: None,
             notar_reward_cert: None,
         });
-        let bank = BankWithScheduler::new_without_scheduler(bank);
         assert!(matches!(
             processor
                 .on_footer(&my_pubkey, &bank, parent, shred_version, footer, None,)
@@ -1322,7 +1302,6 @@ mod tests {
             move |marker: VersionedBlockMarker, allow_initial_update_parent: bool| -> Step {
                 let (bank, parent) = (bank.clone(), parent.clone());
                 Box::new(move |processor, migration_status| {
-                    let bank = BankWithScheduler::new_without_scheduler(bank);
                     processor
                         .on_marker(
                             &bank,
@@ -1377,7 +1356,6 @@ mod tests {
             move |allow_initial_update_parent: bool| -> Step {
                 let (bank, parent) = (bank.clone(), parent.clone());
                 Box::new(move |processor, migration_status| {
-                    let bank = BankWithScheduler::new_without_scheduler(bank);
                     processor
                         .on_marker(
                             &bank,

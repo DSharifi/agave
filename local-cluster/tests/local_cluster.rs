@@ -2139,8 +2139,7 @@ fn test_boot_from_local_state_missing_archive() {
 fn test_randomly_mixed_block_production_methods_between_bootstrap_and_not() {
     // tailored logging just to see two block production methods are working correctly
     agave_logger::setup_with_default(
-        "solana_metrics::metrics=warn,solana_core=warn,\
-         solana_runtime::installed_scheduler_pool=trace,solana_ledger::blockstore_processor=debug,\
+        "solana_metrics::metrics=warn,solana_core=warn,solana_ledger::blockstore_processor=debug,\
          info",
     );
 

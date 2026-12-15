@@ -68,7 +68,6 @@ use {
         },
         bank_forks::BankForks,
         inflation_rewards::points::{InflationPointCalculationEvent, PointValue},
-        installed_scheduler_pool::BankWithScheduler,
         snapshot_bank_utils,
         snapshot_minimizer::SnapshotMinimizer,
         stake_utils,
@@ -1186,9 +1185,8 @@ fn create_snapshot(ledger_path: PathBuf, arg_matches: &ArgMatches<'_>) {
         let parent_blockhash = bank.last_blockhash();
         let tick_entries = create_ticks(num_ticks_per_slot, num_hashes_per_tick, parent_blockhash);
 
-        let scheduler = BankWithScheduler::no_scheduler_available();
         tick_entries.iter().for_each(|tick_entry| {
-            bank.register_tick(&tick_entry.hash, &scheduler);
+            bank.register_tick(&tick_entry.hash);
         });
 
         // Calculate and set the block ID so we can read it to
