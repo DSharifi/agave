@@ -35,7 +35,9 @@ use {
         prioritization_fee_cache::PrioritizationFeeCache,
         transaction_execution::{TransactionStatusMessage, TransactionStatusSender},
     },
-    solana_runtime_transaction::transaction_limits::{DEFAULT_TX_ACCOUNT_LOCKS, MAX_V1_ACCOUNTS},
+    solana_runtime_transaction::transaction_limits::{
+        DEFAULT_TX_ACCOUNT_LOCKS, MAX_V1_TRANSACTION_SIZE,
+    },
     solana_signer::Signer,
     solana_system_interface::{instruction as system_instruction, program as system_program},
     solana_system_transaction as system_transaction,
@@ -1062,22 +1064,8 @@ fn block_with_v0_transaction_loading_an_account_twice_fails_verification(
     assert_matches!(stage.join(), Ok(()));
 }
 
-#[test_case(
-    DEFAULT_TX_ACCOUNT_LOCKS + 1,
-    BlockVerificationOutcome::Verified;
-    "above_legacy_and_v0_account_limit"
-)]
-#[test_case(
-    MAX_V1_ACCOUNTS + 1,
-    BlockVerificationOutcome::VerificationFailed(VerificationFailureReason::InvalidTransaction(
-        TransactionError::SanitizeFailure
-    ));
-    "too_many_accounts"
-)]
-fn block_with_v1_transaction_passes_verification_only_up_to_max_accounts(
-    num_accounts: usize,
-    expected_verification_status: BlockVerificationOutcome,
-) {
+#[test]
+fn block_with_v1_transaction_above_legacy_and_v0_account_lock_limit_passes_verification() {
     let shutdown_flag = Arc::new(AtomicBool::new(false));
     let test_bank = TestBank::new();
     let stage = run_scheduler(
@@ -1087,6 +1075,7 @@ fn block_with_v1_transaction_passes_verification_only_up_to_max_accounts(
         TransactionExecutionContext::default(),
     );
 
+    let num_accounts = DEFAULT_TX_ACCOUNT_LOCKS.saturating_add(1);
     let payer = test_bank.payer();
     let mut instruction = system_instruction::transfer(&payer.pubkey(), &Pubkey::new_unique(), 1);
     instruction.accounts.extend(
@@ -1101,6 +1090,75 @@ fn block_with_v1_transaction_passes_verification_only_up_to_max_accounts(
     )
     .unwrap();
     assert_eq!(message.account_keys.len(), num_accounts);
+    let transaction =
+        VersionedTransaction::try_new(VersionedMessage::V1(message), &[payer]).unwrap();
+
+    let session: BlockVerificationSession<Started> = stage
+        .begin_block(BANK_ID, SLOT, PARENT_BANK_LAST_ENTRY_HASH)
+        .unwrap();
+    submit_entries(
+        &session,
+        entry_views_for_tests(vec![next_versioned_entry(
+            &PARENT_BANK_LAST_ENTRY_HASH,
+            NUM_HASHES_PER_ENTRY,
+            vec![transaction],
+        )]),
+    );
+    let _session: BlockVerificationSession<AllEntriesSubmitted> =
+        session.notify_all_entries_submitted().unwrap();
+
+    assert_eq!(
+        recv_outcome(&stage),
+        BlockVerificationToReplayMessage {
+            slot: SLOT,
+            bank_id: BANK_ID,
+            verification_status: BlockVerificationOutcome::Verified,
+        }
+    );
+
+    shutdown_flag.store(true, Ordering::Relaxed);
+    assert_matches!(stage.join(), Ok(()));
+}
+
+#[test_case(MAX_V1_TRANSACTION_SIZE, BlockVerificationOutcome::Verified; "max_size")]
+#[test_case(
+    MAX_V1_TRANSACTION_SIZE + 1,
+    BlockVerificationOutcome::VerificationFailed(VerificationFailureReason::InvalidTransaction(
+        TransactionError::SanitizeFailure
+    ));
+    "too_large"
+)]
+fn block_with_v1_transaction_passes_verification_only_up_to_max_transaction_size(
+    transaction_size: usize,
+    expected_verification_status: BlockVerificationOutcome,
+) {
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let test_bank = TestBank::new();
+    let stage = run_scheduler(
+        TEST_SCHEDULER_CONFIG,
+        shutdown_flag.clone(),
+        test_bank.bank_forks(),
+        TransactionExecutionContext::default(),
+    );
+
+    let payer = test_bank.payer();
+    let instruction = system_instruction::transfer(&payer.pubkey(), &Pubkey::new_unique(), 1);
+    let mut message = v1::Message::try_compile_with_config(
+        &payer.pubkey(),
+        &[instruction],
+        test_bank.recent_blockhash(),
+        v1::TransactionConfig::empty(),
+    )
+    .unwrap();
+    let unpadded_transaction_size = size_of_val(&v1::V1_PREFIX)
+        .saturating_add(message.size())
+        .saturating_add(v1::SIGNATURE_SIZE);
+    let padding = transaction_size
+        .checked_sub(unpadded_transaction_size)
+        .unwrap();
+    let transfer_instruction = message.instructions.first_mut().unwrap();
+    let padded_data_len = transfer_instruction.data.len().saturating_add(padding);
+    transfer_instruction.data.resize(padded_data_len, 0);
     let transaction =
         VersionedTransaction::try_new(VersionedMessage::V1(message), &[payer]).unwrap();
 
