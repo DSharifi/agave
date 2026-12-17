@@ -96,6 +96,8 @@ pub(super) struct BlockVerificationScheduler {
 
     blocks_in_progress: Vec<BlockVerificationState>,
     max_signatures_per_verification_request: usize,
+    signature_worker_levels: SignatureWorkerLevels,
+    num_active_signature_workers: usize,
 
     entry_hash_verification_workers: VerificationWorkers,
     signature_verification_workers: VerificationWorkers,
@@ -151,14 +153,23 @@ impl BlockVerificationScheduler {
             entry_hash_verification::THREAD_NAME_PREFIX,
             workers_shutdown_signal.signal().clone(),
             scheduler_config.num_entry_hash_workers,
+            scheduler_config.num_entry_hash_workers.get(),
             entry_hash_verification_request_consumer,
             entry_hash_verification_response_sender,
             |_bank_id, request| entry_hash_verification::verify_entry_hash(request),
         );
+        let signature_worker_levels = SignatureWorkerLevels {
+            num_workers: scheduler_config.num_signature_workers.get(),
+            num_spare_workers: scheduler_config.num_spare_signature_workers,
+            lag_for_spare_workers: scheduler_config.signature_lag_for_spare_workers,
+        };
         let signature_verification_workers = VerificationWorkers::spawn(
             signature_verification::THREAD_NAME_PREFIX,
             workers_shutdown_signal.signal().clone(),
-            scheduler_config.num_signature_workers,
+            scheduler_config
+                .num_signature_workers
+                .saturating_add(scheduler_config.num_spare_signature_workers),
+            signature_worker_levels.num_workers,
             signature_verification_request_consumer,
             signature_verification_response_sender,
             |_bank_id, request| signature_verification::verify_signatures(request),
@@ -167,6 +178,7 @@ impl BlockVerificationScheduler {
             transaction_check::THREAD_NAME_PREFIX,
             workers_shutdown_signal.signal().clone(),
             scheduler_config.num_transaction_check_workers,
+            scheduler_config.num_transaction_check_workers.get(),
             transaction_check_request_consumer,
             transaction_check_response_sender,
             {
@@ -205,6 +217,7 @@ impl BlockVerificationScheduler {
             transaction_check_workers,
             transaction_execution_workers,
             scheduler_config.max_signatures_per_verification_request,
+            signature_worker_levels,
         );
 
         let scheduler_thread_join_handle =
@@ -232,6 +245,7 @@ impl BlockVerificationScheduler {
         transaction_check_workers: VerificationWorkers,
         transaction_execution_workers: VerificationWorkers,
         max_signatures_per_verification_request: NonZeroUsize,
+        signature_worker_levels: SignatureWorkerLevels,
     ) -> Self {
         Self {
             replay_message_receiver,
@@ -244,6 +258,8 @@ impl BlockVerificationScheduler {
             workers_shutdown_signal,
             blocks_in_progress: Vec::new(),
             max_signatures_per_verification_request: max_signatures_per_verification_request.get(),
+            signature_worker_levels,
+            num_active_signature_workers: signature_worker_levels.num_workers,
             buffered_replay_response_messages: VecDeque::new(),
             buffered_signature_verification_requests: VecDeque::new(),
             buffered_transaction_check_requests: VecDeque::new(),
@@ -263,6 +279,7 @@ impl BlockVerificationScheduler {
             self.try_flush_completed_blocks()?;
             self.try_flush_buffered_signature_verification_requests();
             self.try_flush_buffered_transaction_check_requests();
+            self.update_num_active_signature_workers();
 
             let replay_message_receiver = if self.workers_can_accept_request() {
                 &self.replay_message_receiver
@@ -340,6 +357,36 @@ impl BlockVerificationScheduler {
                     .push_front(request);
                 break;
             }
+        }
+    }
+
+    fn update_num_active_signature_workers(&mut self) {
+        let blocks_in_progress = self
+            .blocks_in_progress
+            .iter()
+            .filter(|state| state.tracking_state == BlockTrackingState::InProgress);
+        let num_transactions_awaiting_signatures: usize = blocks_in_progress
+            .clone()
+            .map(|state| state.progress_tracker.signature_jobs_pending)
+            .sum();
+        let num_transactions_not_sent_for_execution: usize = blocks_in_progress
+            .map(|state| {
+                state
+                    .transaction_execution_states
+                    .len()
+                    .saturating_sub(state.num_transactions_sent)
+            })
+            .sum();
+        let signature_lag = num_transactions_awaiting_signatures
+            .saturating_sub(num_transactions_not_sent_for_execution);
+
+        let num_active_signature_workers = self
+            .signature_worker_levels
+            .num_active_workers(self.num_active_signature_workers, signature_lag);
+        if num_active_signature_workers != self.num_active_signature_workers {
+            self.num_active_signature_workers = num_active_signature_workers;
+            self.signature_verification_workers
+                .set_num_active_workers(num_active_signature_workers);
         }
     }
 
@@ -943,6 +990,30 @@ impl BlockVerificationStatus {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SignatureWorkerLevels {
+    num_workers: usize,
+    num_spare_workers: usize,
+    lag_for_spare_workers: usize,
+}
+
+impl SignatureWorkerLevels {
+    fn num_active_workers(&self, num_active_workers: usize, signature_lag: usize) -> usize {
+        let spare_workers_are_active = num_active_workers > self.num_workers;
+        let lag_for_spare_workers = if spare_workers_are_active {
+            self.lag_for_spare_workers.div_ceil(2)
+        } else {
+            self.lag_for_spare_workers
+        };
+
+        if signature_lag >= lag_for_spare_workers {
+            self.num_workers.saturating_add(self.num_spare_workers)
+        } else {
+            self.num_workers
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use {
@@ -970,6 +1041,11 @@ mod tests {
     const ENTRY_HASH_VERIFICATION_QUEUE_SIZE: usize = 8;
     const SIGNATURE_VERIFICATION_QUEUE_SIZE: usize = 4;
     const MAX_SIGNATURES_PER_VERIFICATION_REQUEST: NonZeroUsize = NonZeroUsize::new(2).unwrap();
+    const SIGNATURE_WORKER_LEVELS: SignatureWorkerLevels = SignatureWorkerLevels {
+        num_workers: 1,
+        num_spare_workers: 1,
+        lag_for_spare_workers: 2,
+    };
     const TRANSACTION_CHECK_QUEUE_SIZE: usize = 6;
     const NUM_TRANSACTION_EXECUTION_WORKERS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
     const TRANSACTION_EXECUTION_QUEUE_SIZE: NonZeroUsize = NonZeroUsize::new(2).unwrap();
@@ -1024,6 +1100,7 @@ mod tests {
                 VerificationWorkers::none(),
                 VerificationWorkers::none(),
                 MAX_SIGNATURES_PER_VERIFICATION_REQUEST,
+                SIGNATURE_WORKER_LEVELS,
             );
 
             Self {
@@ -1847,5 +1924,56 @@ mod tests {
         let requests_in_flight_per_worker =
             scheduler.transaction_execution_requests_in_flight_per_worker();
         assert_eq!(requests_in_flight_per_worker, [1, 1]);
+    }
+
+    #[test_case(12, 0, 12; "signatures level with execution leave the spare workers parked")]
+    #[test_case(12, 127, 12; "signatures trailing by less than the lag leave the spare workers parked")]
+    #[test_case(12, 128, 32; "signatures trailing by the lag bring in the spare workers")]
+    #[test_case(32, 64, 32; "the spare workers stay while signatures trail by half the lag")]
+    #[test_case(32, 63, 12; "the spare workers leave once signatures trail by less than half the lag")]
+    fn spare_signature_workers_follow_the_signature_lag(
+        num_active_workers: usize,
+        signature_lag: usize,
+        expected_num_active_workers: usize,
+    ) {
+        let signature_worker_levels = SignatureWorkerLevels {
+            num_workers: 12,
+            num_spare_workers: 20,
+            lag_for_spare_workers: 128,
+        };
+        assert_eq!(
+            signature_worker_levels.num_active_workers(num_active_workers, signature_lag),
+            expected_num_active_workers
+        );
+    }
+
+    #[test]
+    fn signature_lag_counts_the_transactions_sent_for_execution_before_their_signatures_verified() {
+        let mut scheduler = ManuallyDrivenScheduler::new();
+        let transactions = [&[A], &[B]]
+            .map(|writes| transaction_with_accounts(&TransactionAccounts { writes, reads: &[] }))
+            .to_vec();
+        let num_active_signature_workers = |scheduler: &mut ManuallyDrivenScheduler| {
+            scheduler.scheduler.update_num_active_signature_workers();
+            scheduler.scheduler.num_active_signature_workers
+        };
+
+        scheduler.begin_block(BANK_ID, SLOT, PARENT_BANK_LAST_ENTRY_HASH);
+        scheduler.submit_entries(
+            BANK_ID,
+            entry_views_for_tests(vec![next_entry(&Hash::default(), 1, transactions)]),
+        );
+        assert_eq!(num_active_signature_workers(&mut scheduler), 1);
+
+        scheduler.respond_transaction_check();
+        scheduler.respond_transaction_check();
+        assert_eq!(
+            scheduler.transaction_execution_requests_in_flight_per_worker(),
+            [1, 1]
+        );
+        assert_eq!(num_active_signature_workers(&mut scheduler), 2);
+
+        scheduler.respond_signatures(true);
+        assert_eq!(num_active_signature_workers(&mut scheduler), 1);
     }
 }

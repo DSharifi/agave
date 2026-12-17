@@ -31,6 +31,8 @@ pub const TEST_SCHEDULER_CONFIG: SchedulerConfig = SchedulerConfig {
     num_entry_hash_workers: NonZeroUsize::new(2).unwrap(),
     max_entry_hash_verifications_in_flight: NonZeroUsize::new(64).unwrap(),
     num_signature_workers: NonZeroUsize::new(2).unwrap(),
+    num_spare_signature_workers: 2,
+    signature_lag_for_spare_workers: 4,
     max_signature_verifications_in_flight: NonZeroUsize::new(16).unwrap(),
     max_signatures_per_verification_request: NonZeroUsize::new(4).unwrap(),
     num_transaction_check_workers: NonZeroUsize::new(2).unwrap(),

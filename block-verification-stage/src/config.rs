@@ -10,6 +10,7 @@ const DEFAULT_MAX_SIGNATURES_PER_VERIFICATION_REQUEST: NonZeroUsize = NonZeroUsi
 const DEFAULT_NUM_TRANSACTION_CHECK_WORKERS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 const DEFAULT_MAX_TRANSACTION_CHECKS_IN_FLIGHT: NonZeroUsize = NonZeroUsize::new(512).unwrap();
 const CPUS_PER_SIGNATURE_AND_EXECUTION_WORKER: usize = 4;
+const DEFAULT_SIGNATURE_LAG_FOR_SPARE_WORKERS: usize = 128;
 const DEFAULT_MAX_TRANSACTION_EXECUTIONS_IN_FLIGHT_PER_WORKER: NonZeroUsize =
     NonZeroUsize::new(16).unwrap();
 
@@ -20,6 +21,8 @@ pub struct SchedulerConfig {
     pub num_entry_hash_workers: NonZeroUsize,
     pub max_entry_hash_verifications_in_flight: NonZeroUsize,
     pub num_signature_workers: NonZeroUsize,
+    pub num_spare_signature_workers: usize,
+    pub signature_lag_for_spare_workers: usize,
     pub max_signature_verifications_in_flight: NonZeroUsize,
     pub max_signatures_per_verification_request: NonZeroUsize,
     pub num_transaction_check_workers: NonZeroUsize,
@@ -34,6 +37,7 @@ impl Default for SchedulerConfig {
         let num_signature_and_execution_workers =
             NonZeroUsize::new(num_cpus / CPUS_PER_SIGNATURE_AND_EXECUTION_WORKER)
                 .unwrap_or(NonZeroUsize::MIN);
+        let max_num_signature_workers = num_cpus.saturating_mul(2) / 3;
         Self {
             replay_to_block_verification_channel_size:
                 DEFAULT_REPLAY_TO_BLOCK_VERIFICATION_CHANNEL_SIZE,
@@ -42,6 +46,9 @@ impl Default for SchedulerConfig {
             num_entry_hash_workers: DEFAULT_NUM_ENTRY_HASH_WORKERS,
             max_entry_hash_verifications_in_flight: DEFAULT_MAX_ENTRY_HASH_VERIFICATIONS_IN_FLIGHT,
             num_signature_workers: num_signature_and_execution_workers,
+            num_spare_signature_workers: max_num_signature_workers
+                .saturating_sub(num_signature_and_execution_workers.get()),
+            signature_lag_for_spare_workers: DEFAULT_SIGNATURE_LAG_FOR_SPARE_WORKERS,
             max_signature_verifications_in_flight: DEFAULT_MAX_SIGNATURE_VERIFICATIONS_IN_FLIGHT,
             max_signatures_per_verification_request:
                 DEFAULT_MAX_SIGNATURES_PER_VERIFICATION_REQUEST,
