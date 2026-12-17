@@ -14,7 +14,7 @@ use {
 pub(crate) const THREAD_NAME_PREFIX: &str = "solBlkVerChk";
 
 /// Sanitizes the transaction, resolves its address lookup tables against the bank of the block,
-/// and checks its number of account locks.
+/// checks its number of account locks, and looks it up in the status cache of the bank.
 pub(crate) fn check_transaction(
     bank_forks: &RwLock<BankForks>,
     bank_id: BankId,
@@ -42,8 +42,11 @@ pub(crate) fn check_transaction(
         ));
     }
 
+    let status_lookup = bank.look_up_transaction_status(&replay_transaction);
+
     Ok(CheckedTransaction {
         replay_transaction: Box::new(replay_transaction),
         transaction_index,
+        status_lookup,
     })
 }

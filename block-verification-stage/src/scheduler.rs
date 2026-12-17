@@ -32,7 +32,10 @@ use {
     solana_entry::entry::EntryVerificationData,
     solana_hash::Hash,
     solana_pubkey::Pubkey,
-    solana_runtime::bank_forks::BankForks,
+    solana_runtime::{
+        bank::{DeferredStatusUpdates, TransactionStatusLookup},
+        bank_forks::BankForks,
+    },
     solana_runtime_transaction::runtime_transaction::ReplayTransaction,
     solana_svm_transaction::{svm_message::SVMMessage, svm_transaction::SVMStaticTransaction},
     std::{
@@ -447,7 +450,7 @@ impl BlockVerificationScheduler {
 
     /// Tries to send the [`BlockVerificationToReplayMessage`] for blocks that have a final outcome.
     fn try_flush_completed_blocks(&mut self) -> Result<(), DisconnectedResponseChannel> {
-        let completed_blocks = self
+        let mut completed_blocks = self
             .blocks_in_progress
             .extract_if(.., |state| state.release_outcome().is_some())
             .map(|state| {
@@ -458,7 +461,23 @@ impl BlockVerificationScheduler {
             })
             .collect::<Vec<_>>();
 
-        for (block_verification_state, verification_status) in &completed_blocks {
+        for (block_verification_state, verification_status) in &mut completed_blocks {
+            // The outcome of a block is sent only once the status cache has the statuses of its
+            // committed transactions, so that the banks created after it see them.
+            let status_updates = block_verification_state
+                .deferred_status_updates
+                .take_pending();
+            if !status_updates.is_empty() {
+                let bank = find_bank(
+                    &self.bank_forks,
+                    block_verification_state.slot,
+                    block_verification_state.bank_id,
+                );
+                // A bank that is not in bank forks was removed, and its statuses cleared.
+                if let Some(bank) = bank {
+                    let _applied = bank.apply_transaction_status_updates(&status_updates);
+                }
+            }
             self.buffered_replay_response_messages
                 .push_back(BlockVerificationToReplayMessage {
                     slot: block_verification_state.slot,
@@ -888,6 +907,7 @@ impl BlockVerificationScheduler {
                 Ok(CheckedTransaction {
                     replay_transaction,
                     transaction_index,
+                    status_lookup,
                 }) => {
                     *block_verification_state
                         .transaction_execution_states
@@ -895,7 +915,7 @@ impl BlockVerificationScheduler {
                         .expect(
                             "every transaction has an index allocated for it before sending it to \
                              check workers",
-                        ) = TransactionExecutionState::Checked(replay_transaction);
+                        ) = TransactionExecutionState::Checked(replay_transaction, status_lookup);
                 }
                 Err(TransactionCheckError::BankNotFound) => {
                     block_verification_state.tracking_state = BlockTrackingState::BankNotFound;
@@ -922,6 +942,7 @@ impl BlockVerificationScheduler {
                     worker_index,
                     result,
                     execute_timings,
+                    status_update,
                 },
         }: WorkerResponse<TransactionExecutionResponse>,
     ) {
@@ -940,6 +961,15 @@ impl BlockVerificationScheduler {
         block_verification_state
             .dependency_tracker
             .complete(transaction_index);
+        if let Some(status_update) = status_update {
+            let status_lookup = block_verification_state
+                .status_lookups
+                .get(transaction_index)
+                .expect("an executed transaction was registered with its status lookup");
+            block_verification_state
+                .deferred_status_updates
+                .push(status_lookup, status_update);
+        }
 
         let progress_tracker = &mut block_verification_state.progress_tracker;
 
@@ -977,10 +1007,11 @@ impl BlockVerificationScheduler {
                 &mut block_verification_state.transaction_execution_states;
             // A transaction is registered only once every earlier one is, so that it also depends
             // on the earlier conflicting transactions checked after it.
-            while let Some(TransactionExecutionState::Checked(transaction)) =
+            while let Some(TransactionExecutionState::Checked(transaction, status_lookup)) =
                 transaction_execution_states.get(dependency_tracker.num_registered())
             {
                 dependency_tracker.register(transaction_account_locks(transaction));
+                block_verification_state.status_lookups.push(*status_lookup);
             }
 
             loop {
@@ -1003,11 +1034,18 @@ impl BlockVerificationScheduler {
                     .get_mut(transaction_index)
                     .map(|state| mem::replace(state, TransactionExecutionState::SentForExecution));
                 let checked_transaction = match transaction_execution_state {
-                    Some(TransactionExecutionState::Checked(transaction)) => Some(transaction),
+                    Some(TransactionExecutionState::Checked(transaction, status_lookup)) => {
+                        Some((transaction, status_lookup))
+                    }
                     _ => None,
                 };
-                let transaction = checked_transaction
+                let (transaction, status_lookup) = checked_transaction
                     .expect("only checked transactions are registered, and each is ready once");
+                // An earlier transaction of the block with the same message has the same fee
+                // payer, which both write. So it was answered, and its status update pushed.
+                let already_processed = block_verification_state
+                    .deferred_status_updates
+                    .is_processed(&status_lookup);
 
                 let progress_tracker = &mut block_verification_state.progress_tracker;
                 progress_tracker.transaction_execution_jobs_pending = progress_tracker
@@ -1030,6 +1068,7 @@ impl BlockVerificationScheduler {
                         transaction_index,
                         worker_index,
                         transaction,
+                        already_processed,
                     },
                 };
                 self.transaction_execution_queues
@@ -1070,6 +1109,8 @@ struct BlockVerificationState {
     progress_tracker: BlockVerificationStatus,
     transaction_execution_states: Vec<TransactionExecutionState>,
     dependency_tracker: DependencyTracker,
+    status_lookups: Vec<TransactionStatusLookup>,
+    deferred_status_updates: DeferredStatusUpdates,
     num_transactions_sent: usize,
     num_signatures_awaiting_verification: usize,
     num_signatures_not_sent_for_execution: usize,
@@ -1086,6 +1127,8 @@ impl BlockVerificationState {
             progress_tracker: BlockVerificationStatus::default(),
             transaction_execution_states: Vec::new(),
             dependency_tracker: DependencyTracker::default(),
+            status_lookups: Vec::new(),
+            deferred_status_updates: DeferredStatusUpdates::default(),
             num_transactions_sent: 0,
             num_signatures_awaiting_verification: 0,
             num_signatures_not_sent_for_execution: 0,
@@ -1127,7 +1170,7 @@ enum BlockTrackingState {
 
 enum TransactionExecutionState {
     AwaitingCheck,
-    Checked(Box<ReplayTransaction>),
+    Checked(Box<ReplayTransaction>, TransactionStatusLookup),
     SentForExecution,
 }
 
@@ -1397,9 +1440,11 @@ mod tests {
             &mut self,
             WorkerRequest { bank_id, request }: WorkerRequest<TransactionCheckRequest>,
         ) {
-            let transaction = Bank::default_for_tests()
+            let bank = Bank::default_for_tests();
+            let transaction = bank
                 .verify_transaction(request.transaction, TransactionVerificationMode::HashOnly)
                 .expect("the tests only submit transactions that pass the check");
+            let status_lookup = bank.look_up_transaction_status(&transaction);
             self.scheduler
                 .handle_transaction_check_response(WorkerResponse {
                     bank_id,
@@ -1407,6 +1452,7 @@ mod tests {
                     response: Ok(CheckedTransaction {
                         replay_transaction: Box::new(transaction),
                         transaction_index: request.transaction_index,
+                        status_lookup,
                     }),
                 });
             self.scheduler.try_flush_completed_blocks().unwrap();
@@ -1431,6 +1477,7 @@ mod tests {
                         worker_index: request.worker_index,
                         result,
                         execute_timings: ExecuteTimings::default(),
+                        status_update: None,
                     },
                 });
             self.scheduler.try_flush_completed_blocks().unwrap();

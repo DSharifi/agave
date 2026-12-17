@@ -1,10 +1,15 @@
 use {
     crate::stage::FooterCheck,
-    agave_transaction_view::transaction_view::UnsanitizedTransactionView, bytes::Bytes,
-    solana_accounts_db::bank_id::BankId, solana_clock::Slot,
-    solana_entry::entry::EntryVerificationData, solana_hash::Hash,
+    agave_transaction_view::transaction_view::UnsanitizedTransactionView,
+    bytes::Bytes,
+    solana_accounts_db::bank_id::BankId,
+    solana_clock::Slot,
+    solana_entry::entry::EntryVerificationData,
+    solana_hash::Hash,
+    solana_runtime::bank::{TransactionStatusLookup, TransactionStatusUpdate},
     solana_runtime_transaction::runtime_transaction::ReplayTransaction,
-    solana_svm_timings::ExecuteTimings, solana_transaction_error::TransactionError,
+    solana_svm_timings::ExecuteTimings,
+    solana_transaction_error::TransactionError,
     std::time::Duration,
 };
 
@@ -56,6 +61,7 @@ pub(crate) struct TransactionCheckRequest {
 pub(crate) struct CheckedTransaction {
     pub(crate) replay_transaction: Box<ReplayTransaction>,
     pub(crate) transaction_index: usize,
+    pub(crate) status_lookup: TransactionStatusLookup,
 }
 
 #[derive(Debug)]
@@ -70,6 +76,7 @@ pub(crate) struct TransactionExecutionRequest {
     pub(crate) transaction_index: usize,
     pub(crate) worker_index: usize,
     pub(crate) transaction: Box<ReplayTransaction>,
+    pub(crate) already_processed: bool,
 }
 
 #[derive(Debug)]
@@ -78,6 +85,7 @@ pub(crate) struct TransactionExecutionResponse {
     pub(crate) worker_index: usize,
     pub(crate) result: Result<(), TransactionExecutionError>,
     pub(crate) execute_timings: ExecuteTimings,
+    pub(crate) status_update: Option<TransactionStatusUpdate>,
 }
 
 #[derive(Debug)]
