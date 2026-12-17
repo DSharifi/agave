@@ -17,7 +17,7 @@ use {
         migration::MigrationStatus,
         unverified_vote_message::UnverifiedCertificate,
     },
-    crossbeam_channel::{Sender, TrySendError},
+    crossbeam_channel::{Receiver, RecvError, Sender, TrySendError, bounded},
     log::*,
     smallvec::{SmallVec, smallvec},
     solana_clock::Slot,
@@ -99,6 +99,8 @@ pub enum BlockComponentProcessorError {
     AbandonedBank(VersionedUpdateParent),
     #[error("invalid reward certs {0}")]
     InvalidRewardCerts(#[from] ValidatedRewardCertError),
+    #[error("block footer certificates were not verified")]
+    FooterCertificatesNotVerified,
     #[error("updating bank footer failed with \"{0}\"")]
     UpdateBankFooter(#[from] BankFooterError),
     #[error("transaction execution failed with \"{0}\"")]
@@ -137,7 +139,8 @@ impl BlockComponentProcessorError {
             | BlockComponentProcessorError::MissingGenesisCertificateMarker
             | BlockComponentProcessorError::MultipleUpdateParents
             | BlockComponentProcessorError::AlpenglowMigrationTransition
-            | BlockComponentProcessorError::UpdateParentNotFirstInLeaderWindow(_) => false,
+            | BlockComponentProcessorError::UpdateParentNotFirstInLeaderWindow(_)
+            | BlockComponentProcessorError::FooterCertificatesNotVerified => false,
         }
     }
 }
@@ -410,7 +413,7 @@ impl BlockComponentProcessor {
         allow_initial_update_parent: bool,
         finalization_cert_sender: Option<&Sender<SmallVec<[Certificate; 2]>>>,
         migration_status: &MigrationStatus,
-    ) -> Result<Option<ValidatedBlockFooter>, BlockComponentProcessorError> {
+    ) -> Result<Option<PendingBlockFooter>, BlockComponentProcessorError> {
         let slot = bank.slot();
         let VersionedBlockMarker::V1(marker) = marker;
 
@@ -599,7 +602,7 @@ impl BlockComponentProcessor {
         shred_version: u16,
         footer: VersionedBlockFooter,
         finalization_cert_sender: Option<&Sender<SmallVec<[Certificate; 2]>>>,
-    ) -> Result<ValidatedBlockFooter, BlockComponentProcessorError> {
+    ) -> Result<PendingBlockFooter, BlockComponentProcessorError> {
         self.stage.on_footer()?;
 
         let VersionedBlockFooter::V1(footer) = footer;
@@ -615,58 +618,50 @@ impl BlockComponentProcessor {
             notar_reward_cert,
         } = footer;
 
-        let reward_cert = ValidatedRewardCert::try_new(
-            bank,
-            shred_version,
-            &skip_reward_cert,
-            &notar_reward_cert,
-        )?;
         let block_producer_time_nanos =
             Self::block_producer_time_nanos_as_i64(block_producer_time_nanos)?;
-        let final_cert = block_final_cert
-            .map(|final_cert| {
-                ValidatedBlockFinalizationCert::try_from_footer(final_cert, bank, shred_version)
-                    .map_err(BlockComponentProcessorError::InvalidFinalizationCertificate)
-            })
-            .transpose()?;
 
-        let (footer_input, pool_input) = match final_cert {
-            None => (None, None),
-            Some(cert) => {
-                let (signers, finalize_cert, notarize_cert) = cert.into_parts();
-                let final_slot = finalize_cert.cert_type.slot();
-                (
-                    Some((signers, final_slot)),
-                    Some((finalize_cert, notarize_cert)),
+        let bank = bank.clone_without_scheduler();
+        let mut certificate_checks = Vec::new();
+        let mut reward_cert = None;
+        if skip_reward_cert.is_some() || notar_reward_cert.is_some() {
+            let bank = bank.clone();
+            let verify_reward_cert = move || {
+                ValidatedRewardCert::try_new(
+                    &bank,
+                    shred_version,
+                    &skip_reward_cert,
+                    &notar_reward_cert,
                 )
-            }
-        };
-
-        // Send finalization cert(s) to consensus pool
-        if let Some((finalize_cert, notarize_cert)) = pool_input
-            && let Some(sender) = finalization_cert_sender
-        {
-            let channel_name = "finalization_cert_sender";
-            let certs = match notarize_cert {
-                None => smallvec![finalize_cert],
-                Some(c) => smallvec![finalize_cert, c],
             };
-            match sender.try_send(certs) {
-                Ok(()) => (),
-                Err(TrySendError::Full(_)) => {
-                    warn!("{my_pubkey}: channel \"{channel_name}\" is full, dropping msg")
-                }
-                Err(TrySendError::Disconnected(_)) => {
-                    warn!("{my_pubkey}: channel \"{channel_name}\" disconnected")
-                }
-            }
+            let (result_receiver, check) = footer_certificate_check(verify_reward_cert);
+            certificate_checks.push(check);
+            reward_cert = Some(result_receiver);
+        }
+        let mut final_cert = None;
+        if let Some(block_final_cert) = block_final_cert {
+            let verify_final_cert = move || {
+                ValidatedBlockFinalizationCert::try_from_footer(
+                    block_final_cert,
+                    &bank,
+                    shred_version,
+                )
+            };
+            let (result_receiver, check) = footer_certificate_check(verify_final_cert);
+            certificate_checks.push(check);
+            final_cert = Some(result_receiver);
         }
 
-        Ok(ValidatedBlockFooter {
-            block_producer_time_nanos,
-            bank_hash,
-            reward_cert,
-            final_cert_input: footer_input,
+        Ok(PendingBlockFooter {
+            certificate_checks,
+            footer: BlockFooterAwaitingChecks {
+                my_pubkey: *my_pubkey,
+                bank_hash,
+                block_producer_time_nanos,
+                reward_cert,
+                final_cert,
+                finalization_cert_sender: finalization_cert_sender.cloned(),
+            },
         })
     }
 
@@ -820,6 +815,106 @@ impl ValidatedBlockFooter {
     }
 }
 
+pub type FooterCertificateCheck = Box<dyn FnOnce() -> bool + Send + Sync>;
+
+fn footer_certificate_check<T: Send + 'static, E: Send + 'static>(
+    verify: impl FnOnce() -> Result<T, E> + Send + Sync + 'static,
+) -> (Receiver<Result<T, E>>, FooterCertificateCheck) {
+    let (result_sender, result_receiver) = bounded(1);
+    let check = Box::new(move || {
+        let result = verify();
+        let is_valid = result.is_ok();
+        // Nobody waits for the result once the footer is dropped, e.g. after its block failed.
+        let _ = result_sender.send(result);
+        is_valid
+    });
+    (result_receiver, check)
+}
+
+pub struct PendingBlockFooter {
+    certificate_checks: Vec<FooterCertificateCheck>,
+    footer: BlockFooterAwaitingChecks,
+}
+
+impl PendingBlockFooter {
+    pub fn into_checks(self) -> (Vec<FooterCertificateCheck>, BlockFooterAwaitingChecks) {
+        (self.certificate_checks, self.footer)
+    }
+}
+
+pub struct BlockFooterAwaitingChecks {
+    my_pubkey: Pubkey,
+    bank_hash: Hash,
+    block_producer_time_nanos: i64,
+    reward_cert: Option<Receiver<Result<Option<ValidatedRewardCert>, ValidatedRewardCertError>>>,
+    final_cert:
+        Option<Receiver<Result<ValidatedBlockFinalizationCert, BlockFinalizationCertError>>>,
+    finalization_cert_sender: Option<Sender<SmallVec<[Certificate; 2]>>>,
+}
+
+impl BlockFooterAwaitingChecks {
+    pub fn resolve(self) -> Result<ValidatedBlockFooter, BlockComponentProcessorError> {
+        let Self {
+            my_pubkey,
+            bank_hash,
+            block_producer_time_nanos,
+            reward_cert,
+            final_cert,
+            finalization_cert_sender,
+        } = self;
+
+        let not_verified =
+            |_: RecvError| BlockComponentProcessorError::FooterCertificatesNotVerified;
+        let reward_cert = match reward_cert {
+            Some(result_receiver) => result_receiver.recv().map_err(not_verified)??,
+            None => None,
+        };
+        let final_cert = match final_cert {
+            Some(result_receiver) => Some(result_receiver.recv().map_err(not_verified)??),
+            None => None,
+        };
+
+        let (footer_input, pool_input) = match final_cert {
+            None => (None, None),
+            Some(cert) => {
+                let (signers, finalize_cert, notarize_cert) = cert.into_parts();
+                let final_slot = finalize_cert.cert_type.slot();
+                (
+                    Some((signers, final_slot)),
+                    Some((finalize_cert, notarize_cert)),
+                )
+            }
+        };
+
+        // Send finalization cert(s) to consensus pool
+        if let Some((finalize_cert, notarize_cert)) = pool_input
+            && let Some(sender) = finalization_cert_sender
+        {
+            let channel_name = "finalization_cert_sender";
+            let certs = match notarize_cert {
+                None => smallvec![finalize_cert],
+                Some(c) => smallvec![finalize_cert, c],
+            };
+            match sender.try_send(certs) {
+                Ok(()) => (),
+                Err(TrySendError::Full(_)) => {
+                    warn!("{my_pubkey}: channel \"{channel_name}\" is full, dropping msg")
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    warn!("{my_pubkey}: channel \"{channel_name}\" disconnected")
+                }
+            }
+        }
+
+        Ok(ValidatedBlockFooter {
+            block_producer_time_nanos,
+            bank_hash,
+            reward_cert,
+            final_cert_input: footer_input,
+        })
+    }
+}
+
 pub struct VoteAccountUpdateStats {
     pub update_us: u64,
     pub vote_accounts_updated: usize,
@@ -834,13 +929,19 @@ mod tests {
             bank_forks::BankForks,
             genesis_utils::{create_genesis_config, create_genesis_config_with_tower_leader},
         },
-        agave_votor_messages::consensus_message::BlockId,
+        agave_votor_messages::{
+            consensus_message::BlockId, reward_certificate::SkipRewardCertificate,
+        },
         bytes::Bytes,
         rand::Rng,
-        solana_bls_signatures::{BLS_SIGNATURE_AFFINE_SIZE, Signature as BLSSignature},
+        solana_bls_signatures::{
+            BLS_SIGNATURE_AFFINE_SIZE, Signature as BLSSignature,
+            SignatureCompressed as BLSSignatureCompressed,
+        },
         solana_clock::DEFAULT_MS_PER_SLOT,
         solana_entry::block_component::{
-            BlockFooterV1, BlockHeaderV1, UpdateParentV1, VersionedUpdateParent,
+            BlockFinalizationCert, BlockFooterV1, BlockHeaderV1, UpdateParentV1,
+            VersionedUpdateParent,
         },
         solana_hash::Hash,
         solana_leader_schedule::NUM_CONSECUTIVE_LEADER_SLOTS,
@@ -1024,6 +1125,7 @@ mod tests {
                 footer,
                 None,
             )
+            .and_then(resolve_running_checks)
             .unwrap()
             .apply(&bank)
             .unwrap();
@@ -1094,6 +1196,7 @@ mod tests {
                 footer,
                 None,
             )
+            .and_then(resolve_running_checks)
             .unwrap()
             .apply(&bank)
             .unwrap();
@@ -1151,7 +1254,9 @@ mod tests {
             notar_reward_cert: None,
         });
         let bank = BankWithScheduler::new_without_scheduler(bank);
-        let result = processor.on_footer(&my_pubkey, &bank, parent, shred_version, footer, None);
+        let result = processor
+            .on_footer(&my_pubkey, &bank, parent, shred_version, footer, None)
+            .and_then(resolve_running_checks);
         if should_pass {
             result.unwrap();
         } else {
@@ -1192,6 +1297,7 @@ mod tests {
         assert!(matches!(
             processor
                 .on_footer(&my_pubkey, &bank, parent, shred_version, footer, None,)
+                .and_then(resolve_running_checks)
                 .unwrap_err(),
             BlockComponentProcessorError::NanosecondClockOutOfBounds
         ));
@@ -1220,9 +1326,87 @@ mod tests {
         assert!(matches!(
             processor
                 .on_footer(&my_pubkey, &bank, parent, shred_version, footer, None,)
+                .and_then(resolve_running_checks)
                 .unwrap_err(),
             BlockComponentProcessorError::NanosecondClockOutOfBounds
         ));
+    }
+
+    fn resolve_running_checks(
+        footer: PendingBlockFooter,
+    ) -> Result<ValidatedBlockFooter, BlockComponentProcessorError> {
+        let (certificate_checks, footer) = footer.into_checks();
+        for check in certificate_checks {
+            check();
+        }
+        footer.resolve()
+    }
+
+    fn footer_with_certs(
+        parent: &Bank,
+        skip_reward_cert: Option<SkipRewardCertificate>,
+        block_final_cert: Option<BlockFinalizationCert>,
+    ) -> VersionedBlockFooter {
+        let parent_time_nanos = parent.clock().unix_timestamp.saturating_mul(1_000_000_000);
+        VersionedBlockFooter::V1(BlockFooterV1 {
+            bank_hash: Hash::new_unique(),
+            block_producer_time_nanos: u64::try_from(parent_time_nanos + 200_000_000).unwrap(),
+            block_user_agent: vec![],
+            block_final_cert,
+            skip_reward_cert,
+            notar_reward_cert: None,
+        })
+    }
+
+    #[test]
+    fn test_footer_with_invalid_reward_and_final_certs_fails_with_reward_cert_error() {
+        let (parent, bank_forks) = create_test_bank();
+        let bank = create_child_bank(&bank_forks, &parent, 1);
+        let bank = BankWithScheduler::new_without_scheduler(bank);
+        let skip_reward_cert =
+            SkipRewardCertificate::try_new(0, BLSSignatureCompressed([0; _]), vec![]).unwrap();
+        let footer = footer_with_certs(
+            &parent,
+            Some(skip_reward_cert),
+            Some(BlockFinalizationCert::new_for_tests()),
+        );
+
+        let (certificate_checks, footer) = processor_after_header()
+            .on_footer(&Pubkey::new_unique(), &bank, parent, 0, footer, None)
+            .unwrap()
+            .into_checks();
+        let results_final_cert_first: Vec<bool> = certificate_checks
+            .into_iter()
+            .rev()
+            .map(|check| check())
+            .collect();
+
+        assert_eq!(results_final_cert_first, [false, false]);
+        assert_matches!(
+            footer.resolve(),
+            Err(BlockComponentProcessorError::InvalidRewardCerts(
+                ValidatedRewardCertError::InvalidSlotNumbers { .. }
+            ))
+        );
+    }
+
+    #[test]
+    fn test_footer_whose_certificate_checks_did_not_run_is_not_verified() {
+        let (parent, bank_forks) = create_test_bank();
+        let bank = create_child_bank(&bank_forks, &parent, 1);
+        let bank = BankWithScheduler::new_without_scheduler(bank);
+        let footer = footer_with_certs(&parent, None, Some(BlockFinalizationCert::new_for_tests()));
+
+        let (certificate_checks, footer) = processor_after_header()
+            .on_footer(&Pubkey::new_unique(), &bank, parent, 0, footer, None)
+            .unwrap()
+            .into_checks();
+        drop(certificate_checks);
+
+        assert_matches!(
+            footer.resolve(),
+            Err(BlockComponentProcessorError::FooterCertificatesNotVerified)
+        );
     }
 
     // Helper function to test nanosecond_time_bounds calculation
@@ -1333,7 +1517,7 @@ mod tests {
                             None,
                             migration_status,
                         )
-                        .map(|_validated_footer| ())
+                        .map(|_footer| ())
                 })
             }
         };
@@ -1391,7 +1575,7 @@ mod tests {
                             None,
                             migration_status,
                         )
-                        .map(|_validated_footer| ())
+                        .map(|_footer| ())
                 })
             }
         };

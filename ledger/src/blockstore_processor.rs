@@ -44,7 +44,9 @@ use {
     solana_runtime::{
         bank::{Bank, BankId, NewBankOptions},
         bank_forks::BankForks,
-        block_component_processor::{BlockComponentProcessorError, ValidatedBlockFooter},
+        block_component_processor::{
+            BlockComponentProcessorError, PendingBlockFooter, ValidatedBlockFooter,
+        },
         commitment::VOTE_THRESHOLD_SIZE,
         installed_scheduler_pool::BankWithScheduler,
         leader_schedule_utils::leader_slot_index,
@@ -1134,6 +1136,13 @@ pub fn confirm_slot(
                 if let Some(parent_bank) = bank.parent() {
                     let allow_initial_update_parent =
                         replay_starts_at_update_parent && marker.is_update_parent();
+                    let resolve_running_checks = |footer: PendingBlockFooter| {
+                        let (certificate_checks, footer) = footer.into_checks();
+                        for check in certificate_checks {
+                            check();
+                        }
+                        footer.resolve()
+                    };
                     let validated_footer = processor
                         .on_marker(
                             bank,
@@ -1144,6 +1153,7 @@ pub fn confirm_slot(
                             finalization_cert_sender,
                             migration_status,
                         )
+                        .and_then(|footer| footer.map(resolve_running_checks).transpose())
                         .inspect_err(|err| {
                             if !matches!(
                                 err,
