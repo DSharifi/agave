@@ -460,6 +460,11 @@ impl AccountsLtHashAsyncProgress {
                 .fetch_sub(1, Ordering::Relaxed);
         }
     }
+
+    #[cfg(feature = "dev-context-only-utils")]
+    pub fn is_at_end_of_slot(&self) -> bool {
+        self.is_at_end_of_slot.load(Ordering::Relaxed)
+    }
 }
 
 /// Derives the chunk size from the number of updates to spawn.

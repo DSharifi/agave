@@ -6858,6 +6858,11 @@ impl Bank {
         self.accounts_lt_hash_async_progress
             .clear_is_at_end_of_slot();
     }
+
+    #[cfg(feature = "dev-context-only-utils")]
+    pub fn accounts_lt_hash_async_progress_is_at_end(&self) -> bool {
+        self.accounts_lt_hash_async_progress.is_at_end_of_slot()
+    }
 }
 
 impl InvokeContextCallback for Bank {

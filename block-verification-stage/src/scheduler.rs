@@ -2036,4 +2036,61 @@ mod tests {
         scheduler.respond_signatures(true);
         assert_eq!(num_active_signature_workers(&mut scheduler), 1);
     }
+
+    #[test]
+    fn all_entries_submitted_after_last_transaction_is_sent_signals_end_of_slot() {
+        let mut scheduler = ManuallyDrivenScheduler::new();
+        let bank = scheduler.scheduler.bank_forks.read().unwrap().root_bank();
+
+        scheduler.begin_block(bank.bank_id(), bank.slot(), PARENT_BANK_LAST_ENTRY_HASH);
+        scheduler.submit_entries(bank.bank_id(), arbitrary_entries_with_a_transaction(1));
+        scheduler.respond_transaction_check();
+        assert_eq!(
+            scheduler
+                .transaction_execution_requests_in_flight_per_worker()
+                .iter()
+                .sum::<usize>(),
+            1
+        );
+        assert!(
+            !bank.accounts_lt_hash_async_progress_is_at_end(),
+            "more entries may still follow"
+        );
+
+        scheduler.notify_all_entries_submitted(bank.bank_id());
+        assert!(bank.accounts_lt_hash_async_progress_is_at_end());
+    }
+
+    #[test]
+    fn last_transaction_sent_after_all_entries_submitted_signals_end_of_slot() {
+        let mut scheduler = ManuallyDrivenScheduler::new();
+        let bank = scheduler.scheduler.bank_forks.read().unwrap().root_bank();
+
+        scheduler.begin_block(bank.bank_id(), bank.slot(), PARENT_BANK_LAST_ENTRY_HASH);
+        scheduler.submit_entries(bank.bank_id(), arbitrary_entries_with_a_transaction(2));
+        scheduler.notify_all_entries_submitted(bank.bank_id());
+        scheduler.respond_transaction_check();
+        assert_eq!(
+            scheduler
+                .transaction_execution_requests_in_flight_per_worker()
+                .iter()
+                .sum::<usize>(),
+            1
+        );
+        scheduler.respond_transaction_check();
+        assert!(
+            !bank.accounts_lt_hash_async_progress_is_at_end(),
+            "the second transaction waits for the first, which writes the same payer"
+        );
+
+        scheduler.respond_transaction_execution(0, Ok(()));
+        assert_eq!(
+            scheduler
+                .transaction_execution_requests_in_flight_per_worker()
+                .iter()
+                .sum::<usize>(),
+            1
+        );
+        assert!(bank.accounts_lt_hash_async_progress_is_at_end());
+    }
 }
