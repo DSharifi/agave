@@ -7,12 +7,12 @@ use {
             BlockVerificationOutcome, BlockVerificationToReplayMessage, VerificationFailureReason,
             replay_to_scheduler::{
                 AbortMessage, AllEntriesSubmittedMessage, BeginMessage, EntryMessage,
-                ReplayToBlockVerificationMessage,
+                FooterChecksMessage, ReplayToBlockVerificationMessage,
             },
             worker::{
-                CheckedTransaction, EntryHashVerificationRequest, SignatureVerificationRequest,
-                SignatureVerificationResponse, TransactionCheckError, TransactionCheckRequest,
-                TransactionExecutionError, TransactionExecutionRequest,
+                CheckedTransaction, EntryHashVerificationRequest, FooterCheckRequest,
+                SignatureVerificationRequest, SignatureVerificationResponse, TransactionCheckError,
+                TransactionCheckRequest, TransactionExecutionError, TransactionExecutionRequest,
                 TransactionExecutionResponse, WorkerRequest, WorkerResponse,
             },
         },
@@ -21,7 +21,7 @@ use {
         utils::{ShutdownOnDrop, find_bank},
         workers::{
             PerWorkerQueues, VerificationQueue, VerificationWorkers, entry_hash_verification,
-            signature_verification, transaction_check,
+            footer_check, signature_verification, transaction_check,
             transaction_execution::{self, TransactionExecutionContext},
         },
     },
@@ -54,6 +54,7 @@ type TransactionCheckQueue =
     VerificationQueue<TransactionCheckRequest, Result<CheckedTransaction, TransactionCheckError>>;
 type TransactionExecutionQueues =
     PerWorkerQueues<TransactionExecutionRequest, TransactionExecutionResponse>;
+type FooterCheckQueue = VerificationQueue<FooterCheckRequest, bool>;
 
 /// The timeout used on waiting for messages before checking for a timeout
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -74,6 +75,8 @@ pub enum SchedulerExitReason {
     TransactionCheckWorkersExited,
     #[error("every transaction execution worker exited")]
     TransactionExecutionWorkersExited,
+    #[error("every footer check worker exited")]
+    FooterCheckWorkersExited,
 }
 
 impl From<DisconnectedResponseChannel> for SchedulerExitReason {
@@ -90,6 +93,7 @@ pub(super) struct BlockVerificationScheduler {
     signature_verification_queue: SignatureVerificationQueue,
     transaction_check_queue: TransactionCheckQueue,
     transaction_execution_queues: TransactionExecutionQueues,
+    footer_check_queue: FooterCheckQueue,
 
     shutdown_signal: Arc<AtomicBool>,
     workers_shutdown_signal: ShutdownOnDrop,
@@ -104,10 +108,12 @@ pub(super) struct BlockVerificationScheduler {
     signature_verification_workers: VerificationWorkers,
     transaction_check_workers: VerificationWorkers,
     transaction_execution_workers: VerificationWorkers,
+    footer_check_workers: VerificationWorkers,
 
     buffered_replay_response_messages: VecDeque<BlockVerificationToReplayMessage>,
     buffered_signature_verification_requests: VecDeque<WorkerRequest<SignatureVerificationRequest>>,
     buffered_transaction_check_requests: VecDeque<WorkerRequest<TransactionCheckRequest>>,
+    buffered_footer_check_requests: VecDeque<WorkerRequest<FooterCheckRequest>>,
 }
 
 impl BlockVerificationScheduler {
@@ -142,6 +148,8 @@ impl BlockVerificationScheduler {
             scheduler_config.num_transaction_execution_workers,
             scheduler_config.max_transaction_executions_in_flight_per_worker,
         );
+        let (footer_check_queue, footer_check_request_consumer, footer_check_response_sender) =
+            FooterCheckQueue::new(scheduler_config.max_footer_checks_in_flight);
 
         let replay_to_block_verification =
             bounded(scheduler_config.replay_to_block_verification_channel_size);
@@ -189,6 +197,15 @@ impl BlockVerificationScheduler {
                 }
             },
         );
+        let footer_check_workers = VerificationWorkers::spawn(
+            footer_check::THREAD_NAME_PREFIX,
+            workers_shutdown_signal.signal().clone(),
+            scheduler_config.num_footer_check_workers,
+            scheduler_config.num_footer_check_workers.get(),
+            footer_check_request_consumer,
+            footer_check_response_sender,
+            |_bank_id, request| footer_check::check_footer(request),
+        );
         let transaction_execution_workers = VerificationWorkers::spawn_per_consumer(
             transaction_execution::THREAD_NAME_PREFIX,
             workers_shutdown_signal.signal().clone(),
@@ -214,6 +231,7 @@ impl BlockVerificationScheduler {
             signature_verification_queue,
             transaction_check_queue,
             transaction_execution_queues,
+            footer_check_queue,
             shutdown_signal,
             workers_shutdown_signal,
             bank_forks,
@@ -221,6 +239,7 @@ impl BlockVerificationScheduler {
             signature_verification_workers,
             transaction_check_workers,
             transaction_execution_workers,
+            footer_check_workers,
             scheduler_config.max_signatures_per_verification_request,
             signature_worker_levels,
         );
@@ -243,6 +262,7 @@ impl BlockVerificationScheduler {
         signature_verification_queue: SignatureVerificationQueue,
         transaction_check_queue: TransactionCheckQueue,
         transaction_execution_queues: TransactionExecutionQueues,
+        footer_check_queue: FooterCheckQueue,
         shutdown_signal: Arc<AtomicBool>,
         workers_shutdown_signal: ShutdownOnDrop,
         bank_forks: Arc<RwLock<BankForks>>,
@@ -250,6 +270,7 @@ impl BlockVerificationScheduler {
         signature_verification_workers: VerificationWorkers,
         transaction_check_workers: VerificationWorkers,
         transaction_execution_workers: VerificationWorkers,
+        footer_check_workers: VerificationWorkers,
         max_signatures_per_verification_request: NonZeroUsize,
         signature_worker_levels: SignatureWorkerLevels,
     ) -> Self {
@@ -260,6 +281,7 @@ impl BlockVerificationScheduler {
             signature_verification_queue,
             transaction_check_queue,
             transaction_execution_queues,
+            footer_check_queue,
             shutdown_signal,
             workers_shutdown_signal,
             bank_forks,
@@ -270,10 +292,12 @@ impl BlockVerificationScheduler {
             buffered_replay_response_messages: VecDeque::new(),
             buffered_signature_verification_requests: VecDeque::new(),
             buffered_transaction_check_requests: VecDeque::new(),
+            buffered_footer_check_requests: VecDeque::new(),
             entry_hash_verification_workers,
             signature_verification_workers,
             transaction_check_workers,
             transaction_execution_workers,
+            footer_check_workers,
         }
     }
 
@@ -287,6 +311,7 @@ impl BlockVerificationScheduler {
             self.try_flush_buffered_signature_verification_requests();
             self.try_flush_buffered_transaction_check_requests();
             self.update_num_active_signature_workers();
+            self.try_flush_buffered_footer_check_requests();
 
             let replay_message_receiver = if self.workers_can_accept_request() {
                 &self.replay_message_receiver
@@ -313,6 +338,10 @@ impl BlockVerificationScheduler {
                     let response = response.map_err(|_: RecvError| SchedulerExitReason::TransactionExecutionWorkersExited)?;
                     let () = self.handle_transaction_execution_response(response);
                 }
+                recv(self.footer_check_queue.response_receiver()) -> response => {
+                    let response = response.map_err(|_: RecvError| SchedulerExitReason::FooterCheckWorkersExited)?;
+                    let () = self.handle_footer_check_response(response);
+                }
                 recv(replay_message_receiver) -> replay_message => {
                     let replay_message = replay_message.map_err(|_: RecvError| SchedulerExitReason::DisconnectedRequestChannel)?;
                     let () = self.handle_replay_message(replay_message);
@@ -327,10 +356,12 @@ impl BlockVerificationScheduler {
             signature_verification_queue,
             transaction_check_queue,
             transaction_execution_queues,
+            footer_check_queue,
             entry_hash_verification_workers,
             signature_verification_workers,
             transaction_check_workers,
             transaction_execution_workers,
+            footer_check_workers,
             ..
         } = self;
 
@@ -341,10 +372,12 @@ impl BlockVerificationScheduler {
         drop(signature_verification_queue);
         drop(transaction_check_queue);
         drop(transaction_execution_queues);
+        drop(footer_check_queue);
         let () = entry_hash_verification_workers.join_workers();
         let () = signature_verification_workers.join_workers();
         let () = transaction_check_workers.join_workers();
         let () = transaction_execution_workers.join_workers();
+        let () = footer_check_workers.join_workers();
 
         Ok(())
     }
@@ -355,6 +388,8 @@ impl BlockVerificationScheduler {
             && self.transaction_check_queue.can_send_request()
             && self.buffered_signature_verification_requests.is_empty()
             && self.buffered_transaction_check_requests.is_empty()
+            && self.footer_check_queue.can_send_request()
+            && self.buffered_footer_check_requests.is_empty()
     }
 
     fn try_flush_buffered_signature_verification_requests(&mut self) {
@@ -396,6 +431,15 @@ impl BlockVerificationScheduler {
         while let Some(request) = self.buffered_transaction_check_requests.pop_front() {
             if let Err(request) = self.transaction_check_queue.try_send(request) {
                 self.buffered_transaction_check_requests.push_front(request);
+                break;
+            }
+        }
+    }
+
+    fn try_flush_buffered_footer_check_requests(&mut self) {
+        while let Some(request) = self.buffered_footer_check_requests.pop_front() {
+            if let Err(request) = self.footer_check_queue.try_send(request) {
+                self.buffered_footer_check_requests.push_front(request);
                 break;
             }
         }
@@ -452,6 +496,9 @@ impl BlockVerificationScheduler {
             }
             ReplayToBlockVerificationMessage::Entry(entry_message) => {
                 self.handle_entry_message(entry_message)
+            }
+            ReplayToBlockVerificationMessage::FooterChecks(footer_checks_message) => {
+                self.handle_footer_checks_message(footer_checks_message)
             }
             ReplayToBlockVerificationMessage::AllEntriesSubmitted(
                 all_entries_submitted_message,
@@ -631,6 +678,42 @@ impl BlockVerificationScheduler {
         self.buffered_transaction_check_requests.extend(requests);
     }
 
+    fn handle_footer_checks_message(
+        &mut self,
+        FooterChecksMessage {
+            bank_id,
+            footer_checks,
+        }: FooterChecksMessage,
+    ) {
+        let Some(block_verification_state) = self.block_verification_state_mut(bank_id) else {
+            // The block already has its outcome
+            return;
+        };
+
+        if block_verification_state.tracking_state != BlockTrackingState::InProgress {
+            return;
+        }
+
+        let progress_tracker = &mut block_verification_state.progress_tracker;
+        progress_tracker.footer_check_jobs_pending = progress_tracker
+            .footer_check_jobs_pending
+            .checked_add(footer_checks.len())
+            .expect("the footer checks pending of a block are bounded by those submitted for it");
+
+        let mut requests = footer_checks.into_iter().map(|footer_check| WorkerRequest {
+            bank_id,
+            request: FooterCheckRequest { footer_check },
+        });
+
+        for request in requests.by_ref() {
+            if let Err(request) = self.footer_check_queue.try_send(request) {
+                self.buffered_footer_check_requests.push_back(request);
+                break;
+            }
+        }
+        self.buffered_footer_check_requests.extend(requests);
+    }
+
     fn handle_abort_message(&mut self, AbortMessage { bank_id }: AbortMessage) {
         let Some(block_verification_state) = self.block_verification_state_mut(bank_id) else {
             // The block completed or failed verification before the abort message arrived
@@ -737,6 +820,36 @@ impl BlockVerificationScheduler {
         if !verified && block_verification_state.tracking_state == BlockTrackingState::InProgress {
             block_verification_state.tracking_state =
                 BlockTrackingState::Invalidated(VerificationFailureReason::InvalidSignature);
+        }
+    }
+
+    fn handle_footer_check_response(
+        &mut self,
+        WorkerResponse {
+            bank_id,
+            elapsed,
+            response: valid,
+        }: WorkerResponse<bool>,
+    ) {
+        self.footer_check_queue.complete_request();
+
+        let block_verification_state = self
+            .block_verification_state_mut(bank_id)
+            .expect("a block is only released once none of its requests are in flight");
+
+        let metrics = &mut block_verification_state.metrics;
+        metrics.footer_check_time = metrics.footer_check_time.saturating_add(elapsed);
+
+        let progress_tracker = &mut block_verification_state.progress_tracker;
+
+        progress_tracker.footer_check_jobs_pending = progress_tracker
+            .footer_check_jobs_pending
+            .checked_sub(1)
+            .expect("each response for a block answers a request counted as pending when sent");
+
+        if !valid && block_verification_state.tracking_state == BlockTrackingState::InProgress {
+            block_verification_state.tracking_state =
+                BlockTrackingState::Invalidated(VerificationFailureReason::InvalidBlockFooter);
         }
     }
 
@@ -1032,6 +1145,7 @@ struct BlockVerificationStatus {
     signature_jobs_pending: usize,
     transaction_check_jobs_pending: usize,
     transaction_execution_jobs_pending: usize,
+    footer_check_jobs_pending: usize,
 }
 
 impl BlockVerificationStatus {
@@ -1040,6 +1154,7 @@ impl BlockVerificationStatus {
             || self.signature_jobs_pending > 0
             || self.transaction_check_jobs_pending > 0
             || self.transaction_execution_jobs_pending > 0
+            || self.footer_check_jobs_pending > 0
     }
 }
 
@@ -1071,7 +1186,7 @@ impl SignatureWorkerLevels {
 mod tests {
     use {
         super::*,
-        crate::workers::PerWorkerRequestConsumers,
+        crate::{stage::FooterCheck, workers::PerWorkerRequestConsumers},
         bytes::Bytes,
         crossbeam_channel::TryRecvError,
         shaq::mpmc,
@@ -1102,6 +1217,7 @@ mod tests {
     const NUM_TRANSACTION_EXECUTION_WORKERS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
     const TRANSACTION_EXECUTION_QUEUE_SIZE: NonZeroUsize = NonZeroUsize::new(2).unwrap();
     const OUTCOME_CHANNEL_SIZE: usize = 64;
+    const FOOTER_CHECK_QUEUE_SIZE: usize = 2;
 
     /// Flushes the completed blocks after every handler call, like the event loop.
     struct ManuallyDrivenScheduler {
@@ -1113,6 +1229,7 @@ mod tests {
         transaction_check_request_consumer: mpmc::Consumer<WorkerRequest<TransactionCheckRequest>>,
         transaction_execution_request_consumers:
             PerWorkerRequestConsumers<TransactionExecutionRequest>,
+        footer_check_request_consumer: mpmc::Consumer<WorkerRequest<FooterCheckRequest>>,
         outcome_receiver: Receiver<BlockVerificationToReplayMessage>,
     }
 
@@ -1135,6 +1252,8 @@ mod tests {
                     NUM_TRANSACTION_EXECUTION_WORKERS,
                     TRANSACTION_EXECUTION_QUEUE_SIZE,
                 );
+            let (footer_check_queue, footer_check_request_consumer, _) =
+                VerificationQueue::new(NonZeroUsize::new(FOOTER_CHECK_QUEUE_SIZE).unwrap());
             let (outcome_sender, outcome_receiver) = bounded(OUTCOME_CHANNEL_SIZE);
             let message_receiver = never();
 
@@ -1145,9 +1264,11 @@ mod tests {
                 signature_verification_queue,
                 transaction_check_queue,
                 transaction_execution_queues,
+                footer_check_queue,
                 Arc::new(AtomicBool::new(false)),
                 ShutdownOnDrop::from(Arc::new(AtomicBool::new(false))),
                 BankForks::new_rw_arc(Bank::default_for_tests()),
+                VerificationWorkers::none(),
                 VerificationWorkers::none(),
                 VerificationWorkers::none(),
                 VerificationWorkers::none(),
@@ -1162,6 +1283,7 @@ mod tests {
                 signature_verification_request_consumer,
                 transaction_check_request_consumer,
                 transaction_execution_request_consumers,
+                footer_check_request_consumer,
                 outcome_receiver,
             }
         }
@@ -1181,6 +1303,18 @@ mod tests {
                     entry_view,
                 }));
             }
+        }
+
+        fn submit_footer_checks(&mut self, bank_id: BankId, num_footer_checks: usize) {
+            let footer_checks = iter::repeat_with(|| FooterCheck::new(|| true))
+                .take(num_footer_checks)
+                .collect();
+            self.handle_message(ReplayToBlockVerificationMessage::FooterChecks(
+                FooterChecksMessage {
+                    bank_id,
+                    footer_checks,
+                },
+            ));
         }
 
         fn notify_all_entries_submitted(&mut self, bank_id: BankId) {
@@ -1296,6 +1430,19 @@ mod tests {
             self.scheduler.try_flush_completed_blocks().unwrap();
         }
 
+        fn respond_footer_check(&mut self, valid: bool) {
+            let request = self
+                .footer_check_request_consumer
+                .try_read()
+                .expect("tests only respond to requests the scheduler sent");
+            self.scheduler.handle_footer_check_response(WorkerResponse {
+                bank_id: request.bank_id,
+                elapsed: Duration::ZERO,
+                response: valid,
+            });
+            self.scheduler.try_flush_completed_blocks().unwrap();
+        }
+
         fn try_recv_outcome(&self) -> Option<BlockVerificationToReplayMessage> {
             match self.outcome_receiver.try_recv() {
                 Ok(outcome) => Some(outcome),
@@ -1320,6 +1467,10 @@ mod tests {
 
         fn transaction_check_requests_in_flight(&self) -> usize {
             self.scheduler.transaction_check_queue.requests_in_flight()
+        }
+
+        fn footer_check_requests_in_flight(&self) -> usize {
+            self.scheduler.footer_check_queue.requests_in_flight()
         }
 
         fn transaction_execution_requests_in_flight_per_worker(&self) -> Vec<usize> {
@@ -1632,6 +1783,41 @@ mod tests {
 
         // The freed room can be used, so the next entry is sent without the queue overflowing.
         scheduler.submit_entries(BANK_ID, arbitrary_entries_with_a_transaction(1));
+    }
+
+    #[test]
+    fn footer_check_workers_cause_backpressure_to_replay_channel() {
+        let mut scheduler = ManuallyDrivenScheduler::new();
+
+        scheduler.begin_block(BANK_ID, SLOT, PARENT_BANK_LAST_ENTRY_HASH);
+        scheduler.submit_footer_checks(BANK_ID, FOOTER_CHECK_QUEUE_SIZE + 1);
+        assert_eq!(
+            scheduler.footer_check_requests_in_flight(),
+            FOOTER_CHECK_QUEUE_SIZE
+        );
+        assert!(
+            !scheduler.scheduler.workers_can_accept_request(),
+            "replay messages must not be received while footer checks are buffered"
+        );
+
+        scheduler.respond_footer_check(true);
+        scheduler
+            .scheduler
+            .try_flush_buffered_footer_check_requests();
+        assert_eq!(
+            scheduler.footer_check_requests_in_flight(),
+            FOOTER_CHECK_QUEUE_SIZE
+        );
+        assert!(
+            !scheduler.scheduler.workers_can_accept_request(),
+            "replay messages must not be received while the footer check request queue is full"
+        );
+
+        scheduler.respond_footer_check(true);
+        assert!(
+            scheduler.scheduler.workers_can_accept_request(),
+            "a response must free up room for a request"
+        );
     }
 
     #[test]

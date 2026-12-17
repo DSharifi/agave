@@ -1,4 +1,5 @@
 pub(crate) mod entry_hash_verification;
+pub(crate) mod footer_check;
 pub(crate) mod signature_verification;
 pub(crate) mod transaction_check;
 pub(crate) mod transaction_execution;

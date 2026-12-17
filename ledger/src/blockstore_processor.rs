@@ -1227,6 +1227,11 @@ pub fn block_verification_result(
         | VerificationFailureReason::TransactionExecutionFailed(error) => {
             BlockstoreProcessorError::InvalidTransaction(error)
         }
+        VerificationFailureReason::InvalidBlockFooter => {
+            BlockstoreProcessorError::BlockComponentProcessor(
+                BlockComponentProcessorError::FooterCertificatesNotVerified,
+            )
+        }
     };
     Err(error)
 }

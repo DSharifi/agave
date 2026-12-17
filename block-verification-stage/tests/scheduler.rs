@@ -11,7 +11,8 @@ use {
         },
         run_scheduler,
         stage::{
-            Aborted, AllEntriesSubmitted, BlockVerificationSession, SchedulerShutdownError, Started,
+            Aborted, AllEntriesSubmitted, BlockVerificationSession, FooterCheck,
+            SchedulerShutdownError, Started,
         },
     },
     crossbeam_channel::RecvTimeoutError,
@@ -1644,6 +1645,122 @@ fn reported_log_messages_are_truncated_beyond_bytes_limit(
         .last()
         .is_some_and(|message| message == LOG_TRUNCATED_MESSAGE);
     assert_eq!(is_truncated, expect_truncated);
+
+    shutdown_flag.store(true, Ordering::Relaxed);
+    assert_matches!(stage.join(), Ok(()));
+}
+
+#[test_case(true, BlockVerificationOutcome::Verified; "passing_checks")]
+#[test_case(
+    false,
+    BlockVerificationOutcome::VerificationFailed(VerificationFailureReason::InvalidBlockFooter);
+    "failing_check"
+)]
+fn footer_checks_run_off_the_submitting_thread_and_decide_the_outcome(
+    last_check_passes: bool,
+    expected_outcome: BlockVerificationOutcome,
+) {
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let test_bank = TestBank::new();
+    let stage = run_scheduler(
+        TEST_SCHEDULER_CONFIG,
+        shutdown_flag.clone(),
+        test_bank.bank_forks(),
+        TransactionExecutionContext::default(),
+    );
+
+    let (check_thread_sender, check_thread_receiver) = crossbeam_channel::unbounded();
+    let footer_check = |passes: bool| {
+        let check_thread_sender = check_thread_sender.clone();
+        FooterCheck::new(move || {
+            check_thread_sender.send(thread::current().id()).unwrap();
+            passes
+        })
+    };
+
+    let session: BlockVerificationSession<Started> = stage
+        .begin_block(BANK_ID, SLOT, PARENT_BANK_LAST_ENTRY_HASH)
+        .unwrap();
+    submit_entries(
+        &session,
+        test_bank.entry_views_for_chain(PARENT_BANK_LAST_ENTRY_HASH, 4, 1),
+    );
+    session
+        .submit_footer_checks(vec![footer_check(true), footer_check(last_check_passes)])
+        .unwrap();
+    let _session: BlockVerificationSession<AllEntriesSubmitted> =
+        session.notify_all_entries_submitted().unwrap();
+
+    assert_eq!(
+        recv_outcome(&stage),
+        BlockVerificationToReplayMessage {
+            slot: SLOT,
+            bank_id: BANK_ID,
+            verification_status: expected_outcome,
+        }
+    );
+    let check_threads: Vec<_> = check_thread_receiver.try_iter().collect();
+    assert_eq!(check_threads.len(), 2);
+    assert!(!check_threads.contains(&thread::current().id()));
+
+    shutdown_flag.store(true, Ordering::Relaxed);
+    assert_matches!(stage.join(), Ok(()));
+}
+
+#[test]
+fn block_failing_a_footer_check_gets_its_outcome_once_every_footer_check_ran() {
+    const NEXT_BANK_ID: BankId = BankId::new(2);
+    const NEXT_SLOT: Slot = SLOT + 1;
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let stage = run_scheduler(
+        TEST_SCHEDULER_CONFIG,
+        shutdown_flag.clone(),
+        TestBank::new().bank_forks(),
+        TransactionExecutionContext::default(),
+    );
+
+    let (release_sender, release_receiver) = crossbeam_channel::bounded::<()>(1);
+    let (ran_sender, ran_receiver) = crossbeam_channel::bounded(1);
+    let check_waiting_for_release = FooterCheck::new(move || {
+        let _ = release_receiver.recv();
+        ran_sender.send(()).unwrap();
+        true
+    });
+
+    let session: BlockVerificationSession<Started> =
+        stage.begin_block(BANK_ID, SLOT, BOGUS_HASH).unwrap();
+    session
+        .submit_footer_checks(vec![FooterCheck::new(|| false), check_waiting_for_release])
+        .unwrap();
+
+    // Outcomes are sent in completion order, so the next block's outcome coming first shows the
+    // failed block waits for its footer check that has not run yet.
+    let next_session: BlockVerificationSession<Started> = stage
+        .begin_block(NEXT_BANK_ID, NEXT_SLOT, BOGUS_HASH)
+        .unwrap();
+    let _next_session: BlockVerificationSession<AllEntriesSubmitted> =
+        next_session.notify_all_entries_submitted().unwrap();
+    assert_eq!(
+        recv_outcome(&stage),
+        BlockVerificationToReplayMessage {
+            slot: NEXT_SLOT,
+            bank_id: NEXT_BANK_ID,
+            verification_status: BlockVerificationOutcome::Verified,
+        }
+    );
+
+    release_sender.send(()).unwrap();
+    assert_eq!(
+        recv_outcome(&stage),
+        BlockVerificationToReplayMessage {
+            slot: SLOT,
+            bank_id: BANK_ID,
+            verification_status: BlockVerificationOutcome::VerificationFailed(
+                VerificationFailureReason::InvalidBlockFooter
+            ),
+        }
+    );
+    assert_eq!(ran_receiver.try_recv(), Ok(()));
 
     shutdown_flag.store(true, Ordering::Relaxed);
     assert_matches!(stage.join(), Ok(()));

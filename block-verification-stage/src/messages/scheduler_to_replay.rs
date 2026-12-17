@@ -26,4 +26,5 @@ pub enum VerificationFailureReason {
     InvalidTransaction(TransactionError),
     TransactionExecutionFailed(TransactionError),
     EntryWithInvalidNumberOfHashes,
+    InvalidBlockFooter,
 }

@@ -1,4 +1,5 @@
 use {
+    crate::stage::FooterCheck,
     agave_transaction_view::transaction_view::UnsanitizedTransactionView, bytes::Bytes,
     solana_accounts_db::bank_id::BankId, solana_clock::Slot,
     solana_entry::entry::EntryVerificationData, solana_hash::Hash,
@@ -37,6 +38,11 @@ pub(crate) struct SignatureVerificationResponse {
     pub(crate) num_transactions: usize,
     pub(crate) num_signatures: usize,
     pub(crate) verified: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct FooterCheckRequest {
+    pub(crate) footer_check: FooterCheck,
 }
 
 #[derive(Debug)]

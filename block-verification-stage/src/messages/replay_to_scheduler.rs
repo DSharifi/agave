@@ -1,12 +1,13 @@
 use {
-    bytes::Bytes, solana_accounts_db::bank_id::BankId, solana_clock::Slot,
-    solana_entry::entry::EntryView, solana_hash::Hash,
+    crate::stage::FooterCheck, bytes::Bytes, solana_accounts_db::bank_id::BankId,
+    solana_clock::Slot, solana_entry::entry::EntryView, solana_hash::Hash,
 };
 
 #[derive(Debug)]
 pub(crate) enum ReplayToBlockVerificationMessage {
     Begin(BeginMessage),
     Entry(EntryMessage),
+    FooterChecks(FooterChecksMessage),
     AllEntriesSubmitted(AllEntriesSubmittedMessage),
     Abort(AbortMessage),
 }
@@ -22,6 +23,12 @@ pub(crate) struct BeginMessage {
 pub(crate) struct EntryMessage {
     pub(crate) bank_id: BankId,
     pub(crate) entry_view: EntryView<Bytes>,
+}
+
+#[derive(Debug)]
+pub(crate) struct FooterChecksMessage {
+    pub(crate) bank_id: BankId,
+    pub(crate) footer_checks: Vec<FooterCheck>,
 }
 
 #[derive(Debug)]

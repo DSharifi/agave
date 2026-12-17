@@ -7,7 +7,7 @@
 //!          │
 //!          │ Ok(session)
 //!          ▼
-//!   ┌─────────────┐  submit_entry(entry)
+//!   ┌─────────────┐  submit_entry(entry), submit_footer_checks(checks)
 //!   │   Started   │◄─────────┐
 //!   │             │──────────┘
 //!   │             │── VerificationFailed ──────────────────────────►┐
@@ -30,14 +30,17 @@
 //!
 //!   Outcome, sent once per block on BlockVerificationStage::scheduler_message_receiver()
 //!   as BlockVerificationToReplayMessage { slot, bank_id, verification_status }:
-//!     Verified            ──► all entries submitted and verified, and their transactions
-//!                             executed
-//!     VerificationFailed  ──► an entry failed verification, possibly before all entries were
-//!                             submitted. Entries submitted afterwards are ignored
+//!     Verified            ──► all entries submitted and verified, their transactions
+//!                             executed, and every footer check passed
+//!     VerificationFailed  ──► an entry or a footer check failed verification, possibly before
+//!                             all entries were submitted. Entries and footer checks submitted
+//!                             afterwards are ignored
 //!     Aborted             ──► aborted before verification finished
 //!     BankNotFound        ──► the bank of the block was not in bank forks when its transactions
 //!                             were being processed
 //!   An abort arriving after the outcome was sent is ignored.
+//!   The outcome of a block is only sent once every footer check submitted while it was in
+//!   progress ran.
 //!
 //!   Every transition fails with an error if the scheduler has shut down.
 //!
@@ -50,7 +53,7 @@ use {
             BlockVerificationToReplayMessage,
             replay_to_scheduler::{
                 AbortMessage, AllEntriesSubmittedMessage, BeginMessage, EntryMessage,
-                ReplayToBlockVerificationMessage,
+                FooterChecksMessage, ReplayToBlockVerificationMessage,
             },
         },
         scheduler::SchedulerExitReason,
@@ -61,13 +64,32 @@ use {
     solana_clock::Slot,
     solana_entry::entry::EntryView,
     solana_hash::Hash,
-    std::{marker::PhantomData, thread::JoinHandle},
+    std::{fmt, marker::PhantomData, thread::JoinHandle},
 };
+
+pub struct FooterCheck(Box<dyn FnOnce() -> bool + Send>);
+
+impl FooterCheck {
+    pub fn new(check: impl FnOnce() -> bool + Send + 'static) -> Self {
+        Self(Box::new(check))
+    }
+
+    pub(crate) fn run(self) -> bool {
+        (self.0)()
+    }
+}
+
+impl fmt::Debug for FooterCheck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FooterCheck")
+    }
+}
 
 /// A type-state used over [`BlockVerificationSession<Started>`] representing the state
 /// where verification of the block has started.
 ///
-/// In this state entries can be added with [`BlockVerificationSession::submit_entry`] until
+/// In this state entries can be added with [`BlockVerificationSession::submit_entry`], and
+/// checks of the block footer with [`BlockVerificationSession::submit_footer_checks`], until
 /// the session is either aborted with [`BlockVerificationSession::abort_block_verification`]
 /// or all its entries are submitted with
 /// [`BlockVerificationSession::notify_all_entries_submitted`], which transitions it to the
@@ -249,6 +271,18 @@ impl BlockVerificationSession<Started> {
             bank_id: self.bank_id,
             entry_view,
         }))
+    }
+
+    pub fn submit_footer_checks(
+        &self,
+        footer_checks: Vec<FooterCheck>,
+    ) -> Result<(), SchedulerShutdownError> {
+        self.send(ReplayToBlockVerificationMessage::FooterChecks(
+            FooterChecksMessage {
+                bank_id: self.bank_id,
+                footer_checks,
+            },
+        ))
     }
 
     /// Tells the scheduler that every entry of the block has been submitted.

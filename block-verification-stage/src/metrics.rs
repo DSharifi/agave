@@ -18,6 +18,7 @@ pub(crate) struct BlockVerificationMetrics {
     pub(crate) signature_verification_time: Duration,
     pub(crate) transaction_check_time: Duration,
     pub(crate) transaction_execution_time: Duration,
+    pub(crate) footer_check_time: Duration,
     pub(crate) execute_timings: ExecuteTimings,
 }
 
@@ -30,6 +31,7 @@ impl BlockVerificationMetrics {
             signature_verification_time: Duration::ZERO,
             transaction_check_time: Duration::ZERO,
             transaction_execution_time: Duration::ZERO,
+            footer_check_time: Duration::ZERO,
             execute_timings: ExecuteTimings::default(),
         }
     }
@@ -78,6 +80,7 @@ impl BlockVerificationMetrics {
                     self.transaction_execution_time.as_micros(),
                     i64
                 ),
+                ("footer_check_us", self.footer_check_time.as_micros(), i64),
                 eager!{report_execute_timings!(self.execute_timings, transactions_are_not_batched)}
             );
         };
