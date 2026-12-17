@@ -1,6 +1,6 @@
 use {
     crate::{
-        bank::{Bank, BankId, TransactionBalancesSet},
+        bank::{Bank, BankId, TransactionBalancesSet, TransactionStatusUpdate},
         bank_utils,
         dependency_tracker::DependencyTracker,
         prioritization_fee_cache::PrioritizationFeeCache,
@@ -114,6 +114,61 @@ pub fn execute_batch<'a>(
     log_messages_bytes_limit: Option<usize>,
     prioritization_fee_cache: Option<&'a PrioritizationFeeCache>,
 ) -> TransactionResult<Vec<TransactionCost>> {
+    let (result, _status_updates) = do_execute_batch(
+        batch,
+        bank,
+        transaction_status_sender,
+        replay_vote_sender,
+        replay_vote_send_type,
+        timings,
+        log_messages_bytes_limit,
+        prioritization_fee_cache,
+        None,
+    );
+    result
+}
+
+pub fn execute_batch_with_deferred_status_updates<'a>(
+    batch: &'a TransactionBatchWithIndexes<impl TransactionWithMeta>,
+    bank: &'a Arc<Bank>,
+    transaction_status_sender: Option<&'a TransactionStatusSender>,
+    replay_vote_sender: Option<&'a ReplayVoteSender>,
+    replay_vote_send_type: ReplayVoteSendType,
+    timings: &'a mut ExecuteTimings,
+    log_messages_bytes_limit: Option<usize>,
+    prioritization_fee_cache: Option<&'a PrioritizationFeeCache>,
+    already_processed: impl Fn(usize) -> bool,
+) -> (
+    TransactionResult<Vec<TransactionCost>>,
+    Vec<TransactionStatusUpdate>,
+) {
+    do_execute_batch(
+        batch,
+        bank,
+        transaction_status_sender,
+        replay_vote_sender,
+        replay_vote_send_type,
+        timings,
+        log_messages_bytes_limit,
+        prioritization_fee_cache,
+        Some(&already_processed),
+    )
+}
+
+fn do_execute_batch<'a>(
+    batch: &'a TransactionBatchWithIndexes<impl TransactionWithMeta>,
+    bank: &'a Arc<Bank>,
+    transaction_status_sender: Option<&'a TransactionStatusSender>,
+    replay_vote_sender: Option<&'a ReplayVoteSender>,
+    replay_vote_send_type: ReplayVoteSendType,
+    timings: &'a mut ExecuteTimings,
+    log_messages_bytes_limit: Option<usize>,
+    prioritization_fee_cache: Option<&'a PrioritizationFeeCache>,
+    already_processed: Option<&dyn Fn(usize) -> bool>,
+) -> (
+    TransactionResult<Vec<TransactionCost>>,
+    Vec<TransactionStatusUpdate>,
+) {
     let TransactionBatchWithIndexes {
         batch,
         transaction_indexes,
@@ -126,19 +181,44 @@ pub fn execute_batch<'a>(
         get_first_error(batch, processing_results)
     };
 
-    let (commit_results, balance_collector) = batch
-        .bank()
-        .load_execute_and_commit_transactions_with_pre_commit_callback(
-            batch,
-            ExecutionRecordingConfig::new_single_setting(transaction_status_sender.is_some()),
-            timings,
-            log_messages_bytes_limit,
-            pre_commit_callback,
-        )?;
+    let recording_config =
+        ExecutionRecordingConfig::new_single_setting(transaction_status_sender.is_some());
+    let output = match already_processed {
+        Some(already_processed) => batch
+            .bank()
+            .load_execute_and_commit_transactions_with_deferred_status_updates(
+                batch,
+                recording_config,
+                timings,
+                log_messages_bytes_limit,
+                pre_commit_callback,
+                already_processed,
+            ),
+        None => batch
+            .bank()
+            .load_execute_and_commit_transactions_with_pre_commit_callback(
+                batch,
+                recording_config,
+                timings,
+                log_messages_bytes_limit,
+                pre_commit_callback,
+            )
+            .map(|(commit_results, balance_collector)| {
+                (commit_results, balance_collector, Vec::new())
+            }),
+    };
+    let (commit_results, balance_collector, status_updates) = match output {
+        Ok(output) => output,
+        Err(err) => return (Err(err), Vec::new()),
+    };
 
     let mut check_block_costs_elapsed = Measure::start("check_block_costs");
 
-    let tx_costs = get_transaction_costs(bank, &commit_results, batch.sanitized_transactions())?;
+    let tx_costs = get_transaction_costs(bank, &commit_results, batch.sanitized_transactions());
+    let tx_costs = match tx_costs {
+        Ok(tx_costs) => tx_costs,
+        Err(err) => return (Err(err), status_updates),
+    };
 
     check_block_costs_elapsed.stop();
     timings.saturating_add_in_place(
@@ -192,7 +272,7 @@ pub fn execute_batch<'a>(
         );
     }
 
-    Ok(tx_costs)
+    (Ok(tx_costs), status_updates)
 }
 
 pub fn check_block_cost_limits(

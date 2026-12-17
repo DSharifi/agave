@@ -59,10 +59,19 @@ impl Bank {
         txs: &[impl core::borrow::Borrow<Tx>],
         lock_results: &[TransactionResult<()>],
         max_age: usize,
+        already_processed: Option<&dyn Fn(usize) -> bool>,
         error_counters: &mut TransactionErrorMetrics,
     ) -> Vec<TransactionCheckResult> {
-        self.check_transactions(txs, lock_results, max_age, false, false, error_counters)
-            .0
+        self.check_transactions(
+            txs,
+            lock_results,
+            max_age,
+            false,
+            false,
+            already_processed,
+            error_counters,
+        )
+        .0
     }
 
     /// External interface for our check function, hiding `strict_nonce_checks`,
@@ -81,6 +90,7 @@ impl Bank {
             max_age,
             collect_processed_slots,
             true,
+            None,
             error_counters,
         )
     }
@@ -111,7 +121,8 @@ impl Bank {
     //     Then, load the nonce account and provisionally validate the nonce can be advanced.
     //   - If neither condition holds, reject the transaction.
     // * Check if the transaction message hash is present in the StatusCache.
-    //   Reject the transaction as AlreadyProcessed if present.
+    //   Reject the transaction as AlreadyProcessed if present. A caller that looked the
+    //   transactions up itself gives the answers in already_processed instead.
     //
     // The options collect_processed_slots and strict_nonce_checks are not part of consensus.
     // We include everything in one omnibus function to have one clear implementation.
@@ -122,6 +133,7 @@ impl Bank {
         max_age: usize,
         collect_processed_slots: bool,
         strict_nonce_checks: bool,
+        already_processed: Option<&dyn Fn(usize) -> bool>,
         error_counters: &mut TransactionErrorMetrics,
     ) -> (Vec<TransactionCheckResult>, Option<Vec<Option<Slot>>>) {
         let check_results: Vec<TransactionCheckResult> = {
@@ -162,7 +174,27 @@ impl Bank {
                 .collect()
         };
 
-        self.check_status_cache(txs, check_results, collect_processed_slots, error_counters)
+        let Some(already_processed) = already_processed else {
+            return self.check_status_cache(
+                txs,
+                check_results,
+                collect_processed_slots,
+                error_counters,
+            );
+        };
+        let check_results = check_results
+            .into_iter()
+            .enumerate()
+            .map(|(index, check_result)| {
+                let checked_transaction_details = check_result?;
+                if already_processed(index) {
+                    error_counters.already_processed += 1;
+                    return Err(TransactionError::AlreadyProcessed);
+                }
+                Ok(checked_transaction_details)
+            })
+            .collect();
+        (check_results, None)
     }
 
     fn check_compute_budget_and_limits(
@@ -297,7 +329,7 @@ impl Bank {
         (lock_results, processed_slots)
     }
 
-    fn get_processed_slot(
+    pub(super) fn get_processed_slot(
         &self,
         message: &impl StaticMessageWithMeta,
         status_cache: &BankStatusCache,
@@ -693,6 +725,7 @@ mod tests {
             bank.max_processing_age(),
             true,
             true,
+            None,
             &mut error_counters,
         );
         assert!(matches!(
@@ -734,16 +767,53 @@ mod tests {
         bank: &Bank,
         txs: &[Tx],
         lock_results: &[TransactionResult<()>],
+        already_processed: Option<&dyn Fn(usize) -> bool>,
     ) -> Vec<TransactionResult<()>> {
         bank.check_transactions_before_execution(
             txs,
             lock_results,
             bank.max_processing_age(),
+            already_processed,
             &mut TransactionErrorMetrics::default(),
         )
         .into_iter()
         .map(|result| result.map(|_| ()))
         .collect()
+    }
+
+    #[test]
+    fn test_check_transactions_with_already_processed_given() {
+        let (genesis_config, _mint_keypair) = solana_genesis_config::create_genesis_config(1);
+        let bank = Bank::new_for_tests(&genesis_config);
+        let blockhash = bank.last_blockhash();
+        let txs = vec![
+            make_test_tx_with_blockhash(TransactionVersion::LEGACY, blockhash),
+            make_test_tx_with_blockhash(TransactionVersion::LEGACY, blockhash),
+            make_test_tx_with_blockhash(TransactionVersion::LEGACY, blockhash),
+            make_test_tx_with_blockhash(TransactionVersion::LEGACY, Hash::new_unique()),
+        ];
+        bank.status_cache.write().unwrap().insert(
+            txs[0].recent_blockhash(),
+            txs[0].message_hash(),
+            bank.slot(),
+            Ok(()),
+        );
+        let lock_results = vec![Ok(()), Ok(()), Err(TransactionError::AccountInUse), Ok(())];
+
+        assert_eq!(
+            check_transactions_for_tests(&bank, &txs, &lock_results, Some(&|index| index != 0)),
+            vec![
+                Ok(()),
+                Err(TransactionError::AlreadyProcessed),
+                Err(TransactionError::AccountInUse),
+                Err(TransactionError::BlockhashNotFound),
+            ],
+            "the answers replace the status cache lookup, after the earlier checks"
+        );
+        assert_eq!(
+            check_transactions_for_tests(&bank, &txs[..1], &lock_results[..1], None),
+            vec![Err(TransactionError::AlreadyProcessed)],
+        );
     }
 
     #[test]
@@ -761,7 +831,7 @@ mod tests {
             Err(TransactionError::WouldExceedMaxBlockCostLimit),
         ];
 
-        let filtered = check_transactions_for_tests(&bank, &txs, &lock_results);
+        let filtered = check_transactions_for_tests(&bank, &txs, &lock_results, None);
 
         assert_eq!(filtered, lock_results);
     }
@@ -776,7 +846,7 @@ mod tests {
         )];
         let lock_results = vec![Ok(())];
 
-        let filtered = check_transactions_for_tests(&bank, &txs, &lock_results);
+        let filtered = check_transactions_for_tests(&bank, &txs, &lock_results, None);
 
         assert_eq!(filtered, [Ok(())]);
         assert_eq!(
@@ -800,7 +870,7 @@ mod tests {
         ];
         let lock_results = vec![Ok(()), Ok(())];
 
-        let filtered = check_transactions_for_tests(&bank, &txs, &lock_results);
+        let filtered = check_transactions_for_tests(&bank, &txs, &lock_results, None);
 
         assert_eq!(filtered, [Ok(()), Ok(())]);
     }
@@ -823,7 +893,7 @@ mod tests {
             Err(TransactionError::TooManyAccountLocks),
         ];
 
-        let filtered = check_transactions_for_tests(&bank, &txs, &lock_results);
+        let filtered = check_transactions_for_tests(&bank, &txs, &lock_results, None);
 
         assert_eq!(
             filtered,

@@ -41,6 +41,9 @@ pub use {
     solana_accounts_db::bank_id::{BankId, BankIdGenerator},
     solana_leader_schedule::SlotLeader,
     solana_reward_info::RewardType,
+    transaction_status_updates::{
+        DeferredStatusUpdates, TransactionStatusLookup, TransactionStatusUpdate,
+    },
 };
 use {
     crate::{
@@ -261,6 +264,7 @@ pub(crate) mod partitioned_epoch_rewards;
 mod recent_blockhashes_account;
 mod sysvar_cache;
 pub(crate) mod tests;
+mod transaction_status_updates;
 
 pub const SECONDS_PER_YEAR: f64 = 365.25 * 24.0 * 60.0 * 60.0;
 const INITIAL_RATE: u64 = 80_000_000_000_000;
@@ -1065,12 +1069,32 @@ impl TxExecutionGuard<'_> {
         error_counters: &mut TransactionErrorMetrics,
         processing_config: TransactionProcessingConfig,
     ) -> LoadAndExecuteTransactionsOutput {
+        self.load_and_execute_transactions_with_already_processed(
+            batch,
+            max_age,
+            timings,
+            error_counters,
+            processing_config,
+            None,
+        )
+    }
+
+    fn load_and_execute_transactions_with_already_processed(
+        &self,
+        batch: &TransactionBatch<impl TransactionWithMeta>,
+        max_age: usize,
+        timings: &mut ExecuteTimings,
+        error_counters: &mut TransactionErrorMetrics,
+        processing_config: TransactionProcessingConfig,
+        already_processed: Option<&dyn Fn(usize) -> bool>,
+    ) -> LoadAndExecuteTransactionsOutput {
         self.bank.do_load_and_execute_transactions(
             batch,
             max_age,
             timings,
             error_counters,
             processing_config,
+            already_processed,
         )
     }
 
@@ -1080,9 +1104,15 @@ impl TxExecutionGuard<'_> {
         processing_results: Vec<TransactionProcessingResult>,
         processed_counts: &ProcessedTransactionCounts,
         timings: &mut ExecuteTimings,
-    ) -> Vec<TransactionCommitResult> {
-        self.bank
-            .commit_transactions(sanitized_txs, processing_results, processed_counts, timings)
+        defer_status_updates: bool,
+    ) -> (Vec<TransactionCommitResult>, Vec<TransactionStatusUpdate>) {
+        self.bank.do_commit_transactions(
+            sanitized_txs,
+            processing_results,
+            processed_counts,
+            timings,
+            defer_status_updates,
+        )
     }
 }
 
@@ -3765,33 +3795,8 @@ impl Bank {
         processing_results: &[TransactionProcessingResult],
     ) {
         let mut status_cache = self.status_cache.write().unwrap();
-        assert_eq!(sanitized_txs.len(), processing_results.len());
-        for (tx, processing_result) in sanitized_txs.iter().zip(processing_results) {
-            if let Ok(processed_tx) = &processing_result {
-                // If this is a blockhash transaction, add the message hash to the status cache
-                // to ensure that this message won't be processed again with a different signature.
-                // Nonce transactions are protected from replay via the durable nonce mechanic.
-                // This exclusion is necessary to support SIMD-0297 (nonce relaxation).
-                if processed_tx.nonce_address().is_none() {
-                    status_cache.insert(
-                        tx.recent_blockhash(),
-                        tx.message_hash(),
-                        self.slot(),
-                        processed_tx.status(),
-                    );
-                }
-
-                if self.store_transaction_signatures_in_status_cache {
-                    // Add the transaction signature to the status cache so that transaction
-                    // status can be queried by transaction signature over RPC.
-                    status_cache.insert(
-                        tx.recent_blockhash(),
-                        tx.signature(),
-                        self.slot(),
-                        processed_tx.status(),
-                    );
-                }
-            }
+        for status_update in self.transaction_status_updates(sanitized_txs, processing_results) {
+            status_update.apply(&mut status_cache, self.slot());
         }
     }
 
@@ -4301,6 +4306,7 @@ impl Bank {
         timings: &mut ExecuteTimings,
         error_counters: &mut TransactionErrorMetrics,
         processing_config: TransactionProcessingConfig,
+        already_processed: Option<&dyn Fn(usize) -> bool>,
     ) -> LoadAndExecuteTransactionsOutput {
         let sanitized_txs = batch.sanitized_transactions();
 
@@ -4308,6 +4314,7 @@ impl Bank {
             sanitized_txs,
             batch.lock_results(),
             max_age,
+            already_processed,
             error_counters,
         ));
         timings.saturating_add_in_place(ExecuteTimingType::CheckUs, check_us);
@@ -4604,6 +4611,24 @@ impl Bank {
         processed_counts: &ProcessedTransactionCounts,
         timings: &mut ExecuteTimings,
     ) -> Vec<TransactionCommitResult> {
+        let (commit_results, _status_updates) = self.do_commit_transactions(
+            sanitized_txs,
+            processing_results,
+            processed_counts,
+            timings,
+            false,
+        );
+        commit_results
+    }
+
+    fn do_commit_transactions(
+        &self,
+        sanitized_txs: &[impl TransactionWithMeta],
+        processing_results: Vec<TransactionProcessingResult>,
+        processed_counts: &ProcessedTransactionCounts,
+        timings: &mut ExecuteTimings,
+        defer_status_updates: bool,
+    ) -> (Vec<TransactionCommitResult>, Vec<TransactionStatusUpdate>) {
         assert!(
             !self.freeze_started(),
             "commit_transactions() working on a bank that is already frozen or is undergoing \
@@ -4685,8 +4710,14 @@ impl Bank {
             .sum();
         self.update_accounts_data_size_delta_on_chain(accounts_data_len_delta);
 
-        let ((), update_transaction_statuses_us) =
-            measure_us!(self.update_transaction_statuses(sanitized_txs, &processing_results));
+        let (status_updates, update_transaction_statuses_us) =
+            measure_us!(if defer_status_updates {
+                self.transaction_status_updates(sanitized_txs, &processing_results)
+                    .collect()
+            } else {
+                self.update_transaction_statuses(sanitized_txs, &processing_results);
+                Vec::new()
+            });
 
         self.filter_program_errors_and_collect_fee_details(&processing_results);
 
@@ -4700,7 +4731,10 @@ impl Bank {
             update_transaction_statuses_us,
         );
 
-        Self::create_commit_results(processing_results)
+        (
+            Self::create_commit_results(processing_results),
+            status_updates,
+        )
     }
 
     /// Convert execution results to commit results without changing bank state.
@@ -4814,14 +4848,17 @@ impl Bank {
         timings: &mut ExecuteTimings,
         log_messages_bytes_limit: Option<usize>,
     ) -> (Vec<TransactionCommitResult>, Option<BalanceCollector>) {
-        self.do_load_execute_and_commit_transactions_with_pre_commit_callback(
-            batch,
-            recording_config,
-            timings,
-            log_messages_bytes_limit,
-            None::<fn(&_) -> _>,
-        )
-        .unwrap()
+        let (commit_results, balance_collector, _status_updates) = self
+            .do_load_execute_and_commit_transactions_with_pre_commit_callback(
+                batch,
+                recording_config,
+                timings,
+                log_messages_bytes_limit,
+                None::<fn(&_) -> _>,
+                None,
+            )
+            .unwrap();
+        (commit_results, balance_collector)
     }
 
     pub fn load_execute_and_commit_transactions_with_pre_commit_callback(
@@ -4832,12 +4869,38 @@ impl Bank {
         log_messages_bytes_limit: Option<usize>,
         pre_commit_callback: impl FnOnce(&[TransactionProcessingResult]) -> Result<()>,
     ) -> Result<(Vec<TransactionCommitResult>, Option<BalanceCollector>)> {
+        let (commit_results, balance_collector, _status_updates) = self
+            .do_load_execute_and_commit_transactions_with_pre_commit_callback(
+                batch,
+                recording_config,
+                timings,
+                log_messages_bytes_limit,
+                Some(pre_commit_callback),
+                None,
+            )?;
+        Ok((commit_results, balance_collector))
+    }
+
+    pub fn load_execute_and_commit_transactions_with_deferred_status_updates(
+        &self,
+        batch: &TransactionBatch<impl TransactionWithMeta>,
+        recording_config: ExecutionRecordingConfig,
+        timings: &mut ExecuteTimings,
+        log_messages_bytes_limit: Option<usize>,
+        pre_commit_callback: impl FnOnce(&[TransactionProcessingResult]) -> Result<()>,
+        already_processed: impl Fn(usize) -> bool,
+    ) -> Result<(
+        Vec<TransactionCommitResult>,
+        Option<BalanceCollector>,
+        Vec<TransactionStatusUpdate>,
+    )> {
         self.do_load_execute_and_commit_transactions_with_pre_commit_callback(
             batch,
             recording_config,
             timings,
             log_messages_bytes_limit,
             Some(pre_commit_callback),
+            Some(&already_processed),
         )
     }
 
@@ -4848,14 +4911,19 @@ impl Bank {
         timings: &mut ExecuteTimings,
         log_messages_bytes_limit: Option<usize>,
         pre_commit_callback: Option<impl FnOnce(&[TransactionProcessingResult]) -> Result<()>>,
-    ) -> Result<(Vec<TransactionCommitResult>, Option<BalanceCollector>)> {
+        already_processed: Option<&dyn Fn(usize) -> bool>,
+    ) -> Result<(
+        Vec<TransactionCommitResult>,
+        Option<BalanceCollector>,
+        Vec<TransactionStatusUpdate>,
+    )> {
         let execution_guard = self.try_enter_transaction_execution();
         let LoadAndExecuteTransactionsOutput {
             processing_results,
             processed_counts,
             balance_collector,
         } = if let Some(execution_guard) = execution_guard.as_ref() {
-            execution_guard.load_and_execute_transactions(
+            execution_guard.load_and_execute_transactions_with_already_processed(
                 batch,
                 self.max_processing_age(),
                 timings,
@@ -4871,6 +4939,7 @@ impl Bank {
                     drop_noop_transactions: false,
                     drop_bail_out_transactions: false,
                 },
+                already_processed,
             )
         } else {
             Self::cancelled_load_and_execute_tx_batch(batch)
@@ -4880,18 +4949,20 @@ impl Bank {
             let () = pre_commit_callback(&processing_results)?;
         }
 
-        let commit_results = if let Some(execution_guard) = execution_guard.as_ref() {
-            execution_guard.commit_transactions(
-                batch.sanitized_transactions(),
-                processing_results,
-                &processed_counts,
-                timings,
-            )
-        } else {
-            Self::create_commit_results(processing_results)
-        };
+        let (commit_results, status_updates) =
+            if let Some(execution_guard) = execution_guard.as_ref() {
+                execution_guard.commit_transactions(
+                    batch.sanitized_transactions(),
+                    processing_results,
+                    &processed_counts,
+                    timings,
+                    already_processed.is_some(),
+                )
+            } else {
+                (Self::create_commit_results(processing_results), Vec::new())
+            };
         drop(execution_guard);
-        Ok((commit_results, balance_collector))
+        Ok((commit_results, balance_collector, status_updates))
     }
 
     /// Process a Transaction. This is used for unit tests and simply calls the vector

@@ -28,6 +28,14 @@ pub type ForkStatus<T> = SmallVec<[(Slot, T); 1]>;
 // The type of the key used in the cache.
 pub(crate) type KeySlice = [u8; CACHED_KEY_SIZE];
 
+const NEW_ENTRY_KEY_INDEX: usize = 0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StatusCacheKey {
+    transaction_blockhash: Hash,
+    key_slice: KeySlice,
+}
+
 type KeyMap<T> = HashMap<KeySlice, ForkStatus<T>>;
 
 // Map of Hash and status
@@ -147,11 +155,8 @@ impl<T: Clone> StatusCache<T> {
     ) -> Option<(Slot, T)> {
         let map = self.cache.get(transaction_blockhash)?;
         let (_, index, keymap) = map;
-        let max_key_index = key.as_ref().len().saturating_sub(CACHED_KEY_SIZE + 1);
-        let index = (*index).min(max_key_index);
-        let key_slice: &[u8; CACHED_KEY_SIZE] =
-            arrayref::array_ref![key.as_ref(), index, CACHED_KEY_SIZE];
-        if let Some(stored_forks) = keymap.get(key_slice) {
+        let (_, key_slice) = key_slice(key.as_ref(), *index);
+        if let Some(stored_forks) = keymap.get(&key_slice) {
             let res = stored_forks
                 .iter()
                 .find(|(f, _)| ancestors.contains_key(f) || self.roots.contains(f))
@@ -161,6 +166,24 @@ impl<T: Clone> StatusCache<T> {
             }
         }
         None
+    }
+
+    pub fn status_cache_key<K: AsRef<[u8]>>(
+        &self,
+        transaction_blockhash: &Hash,
+        key: K,
+    ) -> StatusCacheKey {
+        // An entry keeps its key index until it is removed, so the key stays the one the cache
+        // compares as long as the cache has a status with `transaction_blockhash`.
+        let key_index = self
+            .cache
+            .get(transaction_blockhash)
+            .map_or(NEW_ENTRY_KEY_INDEX, |(_, key_index, _)| *key_index);
+        let (_, key_slice) = key_slice(key.as_ref(), key_index);
+        StatusCacheKey {
+            transaction_blockhash: *transaction_blockhash,
+            key_slice,
+        }
     }
 
     /// Search for a key with any blockhash.
@@ -212,21 +235,17 @@ impl<T: Clone> StatusCache<T> {
         slot: Slot,
         res: T,
     ) {
-        let max_key_index = key.as_ref().len().saturating_sub(CACHED_KEY_SIZE + 1);
-
         // Get the cache entry for this blockhash.
         let (max_slot, key_index, hash_map) = self
             .cache
             .entry(*transaction_blockhash)
-            .or_insert_with(|| (slot, 0, HashMap::new()));
+            .or_insert_with(|| (slot, NEW_ENTRY_KEY_INDEX, HashMap::new()));
 
         // Update the max slot observed to contain txs using this blockhash.
         *max_slot = std::cmp::max(slot, *max_slot);
 
         // Grab the key slice.
-        let key_index = (*key_index).min(max_key_index);
-        let mut key_slice = [0u8; CACHED_KEY_SIZE];
-        key_slice.clone_from_slice(&key.as_ref()[key_index..key_index + CACHED_KEY_SIZE]);
+        let (key_index, key_slice) = key_slice(key.as_ref(), *key_index);
 
         // Insert the slot and tx result into the cache entry associated with
         // this blockhash and keyslice.
@@ -341,6 +360,14 @@ impl<T: Clone> StatusCache<T> {
             .or_insert((key_index, vec![]));
         hash_entry.push((key_slice, res))
     }
+}
+
+fn key_slice(key: &[u8], key_index: usize) -> (usize, KeySlice) {
+    let max_key_index = key.len().saturating_sub(CACHED_KEY_SIZE + 1);
+    let key_index = key_index.min(max_key_index);
+    let mut key_slice = [0u8; CACHED_KEY_SIZE];
+    key_slice.clone_from_slice(&key[key_index..key_index + CACHED_KEY_SIZE]);
+    (key_index, key_slice)
 }
 
 #[cfg(test)]
@@ -680,6 +707,46 @@ mod tests {
         status_cache.insert(&blockhash, sig, 0, ());
         // ensure that clear_slot_entries() doesn't panic
         status_cache.clear_slot_entries(0);
+    }
+
+    #[test]
+    fn test_status_cache_key_is_what_the_cache_compares() {
+        let ancestors = Ancestors::from(vec![0]);
+        for key_index in [None, Some(5)] {
+            let mut status_cache = BankStatusCache::default();
+            let blockhash = Hash::new_unique();
+            if let Some(key_index) = key_index {
+                status_cache.insert_with_slice(&blockhash, 0, key_index, [0; CACHED_KEY_SIZE], ());
+            }
+            let key_index = key_index.unwrap_or(NEW_ENTRY_KEY_INDEX);
+            let key = Hash::new_unique().to_bytes();
+            let mut key_with_same_slice = key;
+            key_with_same_slice[key_index + CACHED_KEY_SIZE] ^= 1;
+            let mut key_with_other_slice = key;
+            key_with_other_slice[key_index] ^= 1;
+
+            let status_cache_key = status_cache.status_cache_key(&blockhash, key);
+            status_cache.insert(&blockhash, key, 0, ());
+
+            assert_eq!(
+                status_cache.status_cache_key(&blockhash, key),
+                status_cache_key
+            );
+            for (other_key, is_same_key) in
+                [(key_with_same_slice, true), (key_with_other_slice, false)]
+            {
+                assert_eq!(
+                    status_cache
+                        .get_status(other_key, &blockhash, &ancestors)
+                        .is_some(),
+                    is_same_key
+                );
+                assert_eq!(
+                    status_cache.status_cache_key(&blockhash, other_key) == status_cache_key,
+                    is_same_key
+                );
+            }
+        }
     }
 
     // Status cache uses a random key offset for each blockhash. Ensure that shorter

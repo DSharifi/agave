@@ -4207,6 +4207,171 @@ fn test_nonce_must_be_advanceable() {
     );
 }
 
+fn execute_with_deferred_status_updates(
+    bank: &Bank,
+    tx: &Transaction,
+    already_processed: bool,
+) -> (Result<Result<()>>, Vec<TransactionStatusUpdate>) {
+    let batch = bank.prepare_batch_for_tests(vec![tx.clone()]);
+    let (commit_results, _balance_collector, status_updates) = bank
+        .load_execute_and_commit_transactions_with_deferred_status_updates(
+            &batch,
+            ExecutionRecordingConfig::new_single_setting(false),
+            &mut ExecuteTimings::default(),
+            None,
+            |_| Ok(()),
+            |_| already_processed,
+        )
+        .unwrap();
+    let [commit_result] = <[_; 1]>::try_from(commit_results).unwrap();
+    (
+        commit_result.map(|committed| committed.status),
+        status_updates,
+    )
+}
+
+fn look_up_transaction_status(bank: &Bank, tx: &Transaction) -> TransactionStatusLookup {
+    bank.look_up_transaction_status(&RuntimeTransaction::from_transaction_for_tests(tx.clone()))
+}
+
+fn processed_slot(bank: &Bank, tx: &Transaction) -> Option<Slot> {
+    let tx = RuntimeTransaction::from_transaction_for_tests(tx.clone());
+    let [processed_slot] =
+        <[_; 1]>::try_from(bank.get_processed_slots_from_status_cache(std::iter::once(&tx)))
+            .unwrap();
+    processed_slot
+}
+
+#[test]
+fn test_deferred_status_updates_answer_like_the_status_cache_once_applied() {
+    let (genesis_config, mint_keypair) = create_genesis_config(LAMPORTS_PER_SOL);
+    let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+    let (direct_bank, _direct_bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+    let transfer = |lamports| {
+        system_transaction::transfer(
+            &mint_keypair,
+            &Pubkey::new_unique(),
+            lamports,
+            genesis_config.hash(),
+        )
+    };
+    let tx = transfer(LAMPORTS_PER_SOL / 10);
+    let failing_tx = transfer(2 * LAMPORTS_PER_SOL);
+    let mut resigned_tx = tx.clone();
+    resigned_tx.signatures[0] = Signature::default();
+    let mut deferred_status_updates = DeferredStatusUpdates::default();
+
+    for (tx, status) in [
+        (&tx, Ok(())),
+        (
+            &failing_tx,
+            Err(TransactionError::InstructionError(
+                0,
+                SystemError::ResultWithNegativeLamports.into(),
+            )),
+        ),
+    ] {
+        let lookup = look_up_transaction_status(&bank, tx);
+        assert!(!deferred_status_updates.is_processed(&lookup));
+        let (result, status_updates) = execute_with_deferred_status_updates(&bank, tx, false);
+        assert_eq!(result, Ok(status.clone()));
+        let [status_update] = <[_; 1]>::try_from(status_updates).unwrap();
+        deferred_status_updates.push(&lookup, status_update);
+        assert_eq!(processed_slot(&bank, tx), None, "the update is deferred");
+        assert!(deferred_status_updates.is_processed(&lookup));
+        assert_eq!(direct_bank.process_transaction(tx), status);
+    }
+
+    // The status cache compares message hashes, so it is the same with another signature.
+    let lookup = look_up_transaction_status(&bank, &resigned_tx);
+    assert!(deferred_status_updates.is_processed(&lookup));
+    let (result, status_updates) = execute_with_deferred_status_updates(&bank, &resigned_tx, true);
+    assert_eq!(result, Err(TransactionError::AlreadyProcessed));
+    assert_eq!(status_updates, vec![]);
+    assert_eq!(
+        direct_bank.process_transaction(&resigned_tx),
+        Err(TransactionError::AlreadyProcessed)
+    );
+
+    assert!(bank.apply_transaction_status_updates(&deferred_status_updates.take_pending()));
+    assert_eq!(deferred_status_updates.num_pending(), 0);
+    for tx in [&tx, &failing_tx, &resigned_tx] {
+        for bank in [&bank, &direct_bank] {
+            assert_eq!(processed_slot(bank, tx), Some(bank.slot()));
+        }
+    }
+    for tx in [&tx, &failing_tx] {
+        assert_eq!(
+            bank.get_signature_status_slot(&tx.signatures[0]),
+            direct_bank.get_signature_status_slot(&tx.signatures[0])
+        );
+    }
+    assert_eq!(bank.get_signature_status(&resigned_tx.signatures[0]), None);
+
+    let unrelated_tx = transfer(1);
+    assert!(
+        !deferred_status_updates.is_processed(&look_up_transaction_status(&bank, &unrelated_tx))
+    );
+}
+
+#[test]
+fn test_status_updates_of_a_quiesced_bank_are_not_applied() {
+    let (genesis_config, mint_keypair) = create_genesis_config(LAMPORTS_PER_SOL);
+    let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+    let tx = system_transaction::transfer(
+        &mint_keypair,
+        &Pubkey::new_unique(),
+        LAMPORTS_PER_SOL / 10,
+        genesis_config.hash(),
+    );
+    let (result, status_updates) = execute_with_deferred_status_updates(&bank, &tx, false);
+    assert_eq!(result, Ok(Ok(())));
+
+    bank.quiesce_transaction_execution();
+
+    assert!(!bank.apply_transaction_status_updates(&status_updates));
+    assert_eq!(processed_slot(&bank, &tx), None);
+    assert_eq!(bank.get_signature_status(&tx.signatures[0]), None);
+}
+
+#[test]
+fn test_deferred_status_update_of_a_nonce_transaction_is_not_by_message_hash() {
+    let (mut bank, _mint_keypair, custodian_keypair, nonce_keypair, bank_forks) =
+        setup_nonce_with_bank(10_000_000, |_| {}, 5_000_000, 250_000, None).unwrap();
+    let custodian_pubkey = custodian_keypair.pubkey();
+    let nonce_pubkey = nonce_keypair.pubkey();
+    let nonce_hash = get_nonce_blockhash(&bank, &nonce_pubkey).unwrap();
+    // Kick the nonce hash off the blockhash queue.
+    for _ in 0..MAX_RECENT_BLOCKHASHES + 1 {
+        goto_end_of_slot(bank.clone());
+        bank = new_from_parent_with_fork_next_slot(bank, bank_forks.as_ref());
+    }
+    let nonce_tx = Transaction::new_signed_with_payer(
+        &[
+            system_instruction::advance_nonce_account(&nonce_pubkey, &nonce_pubkey),
+            system_instruction::transfer(&custodian_pubkey, &Pubkey::new_unique(), 100_000),
+        ],
+        Some(&custodian_pubkey),
+        &[&custodian_keypair, &nonce_keypair],
+        nonce_hash,
+    );
+    let lookup = look_up_transaction_status(&bank, &nonce_tx);
+    let (result, status_updates) = execute_with_deferred_status_updates(&bank, &nonce_tx, false);
+    assert_eq!(result, Ok(Ok(())));
+    let [status_update] = <[_; 1]>::try_from(status_updates).unwrap();
+    let mut deferred_status_updates = DeferredStatusUpdates::default();
+
+    deferred_status_updates.push(&lookup, status_update);
+
+    assert!(!deferred_status_updates.is_processed(&lookup));
+    assert!(bank.apply_transaction_status_updates(&deferred_status_updates.take_pending()));
+    assert_eq!(processed_slot(&bank, &nonce_tx), None);
+    assert_eq!(
+        bank.get_signature_status(&nonce_tx.signatures[0]),
+        Some(Ok(()))
+    );
+}
+
 #[test]
 fn test_nonce_transaction() {
     let (mut bank, _mint_keypair, custodian_keypair, nonce_keypair, bank_forks) =
