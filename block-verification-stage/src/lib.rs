@@ -19,7 +19,8 @@ pub mod messages;
 pub mod stage;
 
 pub use {
-    config::SchedulerConfig, stage::BlockVerificationStage,
+    config::{MAX_TRANSACTION_EXECUTION_WORKERS, SchedulerConfig},
+    stage::BlockVerificationStage,
     workers::transaction_execution::TransactionExecutionContext,
 };
 
