@@ -484,6 +484,95 @@ fn transactions_execute_in_block_order_and_are_committed_to_the_bank() {
     assert_matches!(stage.join(), Ok(()));
 }
 
+#[test]
+fn transfers_from_payers_funded_earlier_in_the_block_are_all_committed() {
+    const NUM_TRANSFERS: usize = 20;
+    const LAMPORTS_PER_PAYER: u64 = 10_000_000;
+
+    let execution_room = TEST_SCHEDULER_CONFIG
+        .num_transaction_execution_workers
+        .checked_mul(TEST_SCHEDULER_CONFIG.max_transaction_executions_in_flight_per_worker)
+        .unwrap();
+    assert!(NUM_TRANSFERS > execution_room.get());
+
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let test_bank = TestBank::new();
+    let stage = run_scheduler(
+        TEST_SCHEDULER_CONFIG,
+        shutdown_flag.clone(),
+        test_bank.bank_forks(),
+        TransactionExecutionContext::default(),
+    );
+
+    let payers: Vec<_> = iter::repeat_with(Keypair::new)
+        .take(NUM_TRANSFERS)
+        .collect();
+    let recipients: Vec<_> = iter::repeat_with(Keypair::new)
+        .take(NUM_TRANSFERS)
+        .collect();
+    let funding_instructions: Vec<_> = payers
+        .iter()
+        .map(|payer| {
+            system_instruction::transfer(
+                &test_bank.payer().pubkey(),
+                &payer.pubkey(),
+                LAMPORTS_PER_PAYER,
+            )
+        })
+        .collect();
+    let funding = Transaction::new_signed_with_payer(
+        &funding_instructions,
+        Some(&test_bank.payer().pubkey()),
+        &[test_bank.payer()],
+        test_bank.recent_blockhash(),
+    );
+    let transfers = payers.iter().zip(&recipients).map(|(payer, recipient)| {
+        system_transaction::transfer(
+            payer,
+            &recipient.pubkey(),
+            LAMPORTS_PER_PAYER,
+            test_bank.recent_blockhash(),
+        )
+    });
+    let transactions = iter::once(funding).chain(transfers).collect();
+
+    let session: BlockVerificationSession<Started> = stage
+        .begin_block(BANK_ID, SLOT, PARENT_BANK_LAST_ENTRY_HASH)
+        .unwrap();
+    submit_entries(
+        &session,
+        entry_views_for_tests(vec![next_entry(
+            &PARENT_BANK_LAST_ENTRY_HASH,
+            NUM_HASHES_PER_ENTRY,
+            transactions,
+        )]),
+    );
+    let _session: BlockVerificationSession<AllEntriesSubmitted> =
+        session.notify_all_entries_submitted().unwrap();
+
+    assert_eq!(
+        recv_outcome(&stage),
+        BlockVerificationToReplayMessage {
+            slot: SLOT,
+            bank_id: BANK_ID,
+            verification_status: BlockVerificationOutcome::Verified,
+        }
+    );
+
+    let bank = test_bank.bank();
+    for (payer, recipient) in payers.iter().zip(&recipients) {
+        assert_eq!(
+            bank.get_balance(&payer.pubkey()),
+            0,
+            "each payer forwarded the whole balance it was funded with"
+        );
+        assert_eq!(bank.get_balance(&recipient.pubkey()), LAMPORTS_PER_PAYER);
+    }
+
+    shutdown_flag.store(true, Ordering::Relaxed);
+    assert_matches!(stage.join(), Ok(()));
+}
+
 #[derive(Debug)]
 enum InvalidEntry {
     /// The first entry does not follow the parent bank's last entry hash.
