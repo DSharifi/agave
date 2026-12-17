@@ -6790,6 +6790,8 @@ fn test_initialize_progress_and_fork_choice_with_duplicates() {
         None,
         &mut ExecuteTimings::default(),
         &MigrationStatus::default(),
+        None,
+        None,
     )
     .unwrap();
 

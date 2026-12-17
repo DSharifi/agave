@@ -3128,6 +3128,7 @@ impl ReplayStage {
             false,
             process_active_banks_context.migration_status.as_ref(),
             block_verification_sessions,
+            None,
         )?;
         let tx_count_after = w_replay_progress.num_txs;
         let tx_count = tx_count_after - tx_count_before;

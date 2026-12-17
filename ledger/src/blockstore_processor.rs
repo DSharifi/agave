@@ -66,7 +66,7 @@ use {
         cmp,
         collections::{HashMap, HashSet},
         num::Saturating,
-        ops::Index,
+        ops::{Index, Range},
         path::PathBuf,
         result,
         sync::{Arc, OnceLock, RwLock, atomic::AtomicBool},
@@ -584,6 +584,12 @@ fn verify_ticks<D: AsRef<[u8]>>(
     Ok(())
 }
 
+pub struct PreloadedSlotComponents {
+    slot: Slot,
+    slot_components: Vec<ParsedBlockComponent>,
+    completed_ranges: Vec<Range<u32>>,
+}
+
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
 fn confirm_full_slot(
@@ -597,7 +603,9 @@ fn confirm_full_slot(
     replay_vote_sender: Option<&ReplayVoteSender>,
     timing: &mut ExecuteTimings,
     migration_status: &MigrationStatus,
-) -> result::Result<(), BlockstoreProcessorError> {
+    preloaded: Option<PreloadedSlotComponents>,
+    read_ahead_slot: Option<Slot>,
+) -> result::Result<Option<PreloadedSlotComponents>, BlockstoreProcessorError> {
     let mut confirmation_timing = ConfirmationTiming::default();
     let skip_verification = !opts.run_verification;
     let slot = bank.slot();
@@ -623,7 +631,20 @@ fn confirm_full_slot(
         opts.allow_dead_slots,
         migration_status,
         block_verification_sessions,
+        preloaded,
     )?;
+
+    let mut preloaded_next_slot = None;
+    if let Some(read_ahead_slot) = read_ahead_slot
+        && let Ok((slot_components, completed_ranges, true)) = blockstore
+            .get_slot_component_views_with_shred_info(read_ahead_slot, 0, opts.allow_dead_slots)
+    {
+        preloaded_next_slot = Some(PreloadedSlotComponents {
+            slot: read_ahead_slot,
+            slot_components,
+            completed_ranges,
+        });
+    }
 
     let outcome = block_verification_sessions
         .finish(bank_id)
@@ -641,7 +662,7 @@ fn confirm_full_slot(
         ));
     }
 
-    Ok(())
+    Ok(preloaded_next_slot)
 }
 
 /// Measures different parts of the slot confirmation processing pipeline.
@@ -1002,14 +1023,25 @@ pub fn confirm_slot(
     allow_dead_slots: bool,
     migration_status: &MigrationStatus,
     block_verification_sessions: &mut BlockVerificationSessions,
+    preloaded_slot_components: Option<PreloadedSlotComponents>,
 ) -> result::Result<(), BlockstoreProcessorError> {
     let slot = bank.slot();
 
     let (slot_components, completed_ranges, slot_full) = {
         let mut load_elapsed = Measure::start("load_elapsed");
-        let load_result = blockstore
-            .get_slot_component_views_with_shred_info(slot, progress.num_shreds, allow_dead_slots)
-            .map_err(BlockstoreProcessorError::FailedToLoadEntries);
+        let preloaded_components = preloaded_slot_components
+            .filter(|preloaded| preloaded.slot == slot && progress.num_shreds == 0)
+            .map(|preloaded| (preloaded.slot_components, preloaded.completed_ranges, true));
+        let load_result = match preloaded_components {
+            Some(components) => Ok(components),
+            None => blockstore
+                .get_slot_component_views_with_shred_info(
+                    slot,
+                    progress.num_shreds,
+                    allow_dead_slots,
+                )
+                .map_err(BlockstoreProcessorError::FailedToLoadEntries),
+        };
         load_elapsed.stop();
         if load_result.is_err() {
             timing.fetch_fail_elapsed += load_elapsed.as_us();
@@ -1635,6 +1667,7 @@ fn load_frozen_forks(
         let mut root_retain_us = 0;
         let mut process_single_slot_us = 0;
         let mut voting_us = 0;
+        let mut read_ahead = None;
 
         while !pending_slots.is_empty() {
             timing.details.per_program_timings.clear();
@@ -1674,9 +1707,14 @@ fn load_frozen_forks(
             {
                 progress.num_shreds = u64::from(meta.replay_fec_set_index);
             }
+            let read_ahead_slot = meta
+                .next_slots
+                .last()
+                .copied()
+                .or_else(|| pending_slots.last().map(|(_, bank, _)| bank.slot()));
             let mut m = Measure::start("process_single_slot");
             let bank = bank_forks.write().unwrap().insert(bank);
-            if let Err(error) = process_single_slot(
+            let replayed = process_single_slot(
                 blockstore,
                 &bank,
                 shred_version,
@@ -1688,41 +1726,47 @@ fn load_frozen_forks(
                 None,
                 timing,
                 &migration_status,
-            ) {
-                let _ = block_verification_sessions.abort(bank.bank_id());
+                read_ahead.take(),
+                read_ahead_slot,
+            );
+            match replayed {
+                Ok(preloaded_next_slot) => read_ahead = preloaded_next_slot,
+                Err(error) => {
+                    let _ = block_verification_sessions.abort(bank.bank_id());
 
-                if error.is_alpenglow_migration_transition() {
-                    assert!(bank_forks.write().unwrap().remove(bank.slot()).is_some());
-                    assert!(migration_status.is_ready_to_enable());
-                    // This was the first Alpenglow block. Enable Alpenglow and replay it with
-                    // Alpenglow rules. Handle the transition even when `abort_on_invalid_block`
-                    // is set because the bank is not invalid; it was deliberately interrupted
-                    // while configured for TowerBFT.
-                    let genesis_slot = migration_status.enable_alpenglow_during_startup();
+                    if error.is_alpenglow_migration_transition() {
+                        assert!(bank_forks.write().unwrap().remove(bank.slot()).is_some());
+                        assert!(migration_status.is_ready_to_enable());
+                        // This was the first Alpenglow block. Enable Alpenglow and replay it with
+                        // Alpenglow rules. Handle the transition even when `abort_on_invalid_block`
+                        // is set because the bank is not invalid; it was deliberately interrupted
+                        // while configured for TowerBFT.
+                        let genesis_slot = migration_status.enable_alpenglow_during_startup();
 
-                    // We need to clear pending_slots as it might contain Alpenglow blocks initialized as TowerBFT banks.
-                    // Clear and populate pending slots from alpenglow genesis
-                    cleanup_and_populate_pending_from_alpenglow_genesis(
-                        &bank,
-                        genesis_slot,
-                        bank_forks,
-                        blockstore,
-                        leader_schedule_cache,
-                        &mut pending_slots,
-                        opts,
-                        transaction_status_sender,
-                        &migration_status,
-                    )?;
+                        // We need to clear pending_slots as it might contain Alpenglow blocks initialized as TowerBFT banks.
+                        // Clear and populate pending slots from alpenglow genesis
+                        cleanup_and_populate_pending_from_alpenglow_genesis(
+                            &bank,
+                            genesis_slot,
+                            bank_forks,
+                            blockstore,
+                            leader_schedule_cache,
+                            &mut pending_slots,
+                            opts,
+                            transaction_status_sender,
+                            &migration_status,
+                        )?;
+                        continue;
+                    }
+
+                    bank_forks.write().unwrap().clear_bank(bank.slot(), false);
+
+                    if opts.abort_on_invalid_block {
+                        return Err(error);
+                    }
+
                     continue;
                 }
-
-                bank_forks.write().unwrap().clear_bank(bank.slot(), false);
-
-                if opts.abort_on_invalid_block {
-                    return Err(error);
-                }
-
-                continue;
             }
             txs += progress.num_txs;
 
@@ -1994,7 +2038,9 @@ pub fn process_single_slot(
     replay_vote_sender: Option<&ReplayVoteSender>,
     timing: &mut ExecuteTimings,
     migration_status: &MigrationStatus,
-) -> result::Result<(), BlockstoreProcessorError> {
+    preloaded: Option<PreloadedSlotComponents>,
+    read_ahead_slot: Option<Slot>,
+) -> result::Result<Option<PreloadedSlotComponents>, BlockstoreProcessorError> {
     let slot = bank.slot();
 
     if !opts.skip_inter_slot_verification {
@@ -2002,7 +2048,7 @@ pub fn process_single_slot(
             ChainedBlockIdCheck::Inactive | ChainedBlockIdCheck::Pass => (),
             ChainedBlockIdCheck::Unavailable => {
                 // no shreds to replay
-                return Ok(());
+                return Ok(preloaded);
             }
             ChainedBlockIdCheck::Mismatch => {
                 // Mismatch, mark dead
@@ -2017,7 +2063,7 @@ pub fn process_single_slot(
 
     // Mark corrupt slots as dead so validators don't replay this slot and
     // see AlreadyProcessed errors later in ReplayStage
-    confirm_full_slot(
+    let preloaded_next_slot = confirm_full_slot(
         blockstore,
         bank,
         shred_version,
@@ -2028,6 +2074,8 @@ pub fn process_single_slot(
         replay_vote_sender,
         timing,
         migration_status,
+        preloaded,
+        read_ahead_slot,
     )
     .map_err(|err| {
         if err.is_alpenglow_migration_transition() {
@@ -2073,7 +2121,7 @@ pub fn process_single_slot(
         transaction_status_sender.send_transaction_status_freeze_message(bank);
     }
 
-    Ok(())
+    Ok(preloaded_next_slot)
 }
 
 // used for tests only
@@ -4093,6 +4141,8 @@ pub mod tests {
             None,
             &mut ExecuteTimings::default(),
             &MigrationStatus::default(),
+            None,
+            None,
         )
         .unwrap();
         bank_forks.write().unwrap().set_root(1, None, None);
@@ -5029,6 +5079,7 @@ pub mod tests {
             false,
             &MigrationStatus::default(),
             &mut block_verification_sessions,
+            None,
         )
         .unwrap_err();
     }
@@ -5066,6 +5117,7 @@ pub mod tests {
             false,
             &MigrationStatus::post_migration_status(),
             &mut block_verification_sessions,
+            None,
         )
         .unwrap();
 
@@ -5140,6 +5192,7 @@ pub mod tests {
             false,
             &MigrationStatus::post_migration_status(),
             &mut block_verification_sessions,
+            None,
         );
         assert_matches!(
             result,
