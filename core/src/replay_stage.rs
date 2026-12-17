@@ -3105,6 +3105,7 @@ impl ReplayStage {
         replay_stats: &RwLock<ReplaySlotStats>,
         replay_progress: &RwLock<ConfirmationProgress>,
         finalization_cert_sender: &Sender<SmallVec<[Certificate; 2]>>,
+        block_verification_sessions: &mut BlockVerificationSessions,
     ) -> result::Result<usize, BlockstoreProcessorError> {
         let mut w_replay_stats = replay_stats.write().unwrap();
         let mut w_replay_progress = replay_progress.write().unwrap();
@@ -3126,6 +3127,7 @@ impl ReplayStage {
             Some(finalization_cert_sender),
             false,
             process_active_banks_context.migration_status.as_ref(),
+            block_verification_sessions,
         )?;
         let tx_count_after = w_replay_progress.num_txs;
         let tx_count = tx_count_after - tx_count_before;
@@ -3774,6 +3776,7 @@ impl ReplayStage {
         process_active_banks_context: &ProcessActiveBanksContext,
         bank_replay_result_tracker: BankReplayResultTracker,
         finalization_cert_sender: &Sender<SmallVec<[Certificate; 2]>>,
+        block_verification_sessions: &mut BlockVerificationSessions,
     ) -> (ReplaySlotFromBlockstore, Option<u64>) {
         let BankReplayResultTracker {
             mut replay_result,
@@ -3828,6 +3831,7 @@ impl ReplayStage {
             &replay_stats,
             &replay_progress,
             finalization_cert_sender,
+            block_verification_sessions,
         );
         replay_blockstore_time.stop();
         replay_result.replay_result = Some(blockstore_result);
@@ -3846,6 +3850,7 @@ impl ReplayStage {
         bank_replay_result_trackers: Vec<BankReplayResultTracker>,
         replay_timing: &mut ReplayLoopTiming,
         finalization_cert_sender: &Sender<SmallVec<[Certificate; 2]>>,
+        block_verification_sessions: &mut BlockVerificationSessions,
     ) -> Vec<ReplaySlotFromBlockstore> {
         bank_replay_result_trackers
             .into_iter()
@@ -3859,6 +3864,7 @@ impl ReplayStage {
                     process_active_banks_context,
                     bank_replay_result_tracker,
                     finalization_cert_sender,
+                    block_verification_sessions,
                 );
                 if let Some(replay_blockstore_us) = replay_blockstore_us {
                     replay_timing.replay_blockstore_us += replay_blockstore_us;
@@ -4296,6 +4302,7 @@ impl ReplayStage {
             bank_replay_result_trackers,
             replay_timing,
             finalization_cert_sender,
+            block_verification_sessions,
         );
 
         for replay_result in &mut replay_result_vec {
@@ -4317,24 +4324,11 @@ impl ReplayStage {
             let mut replay_progress = bank_progress.replay_progress.write().unwrap();
 
             let sent = match &replay_result.replay_result {
-                Some(Ok(_tx_count)) => {
-                    let entries = replay_progress.take_entries_for_verification();
-                    let submitted = block_verification_sessions.submit_entries(
-                        bank.bank_id(),
-                        bank_slot,
-                        replay_progress.parent_bank_last_entry_hash(),
-                        entries,
-                    );
-                    submitted.and_then(|()| {
-                        if replay_progress.is_awaiting_verification() {
-                            block_verification_sessions.notify_all_entries_submitted(bank.bank_id())
-                        } else {
-                            Ok(())
-                        }
-                    })
+                Some(Ok(_)) if replay_progress.is_awaiting_verification() => {
+                    block_verification_sessions.notify_all_entries_submitted(bank.bank_id())
                 }
+                Some(Ok(_)) | None => Ok(()),
                 Some(Err(_)) => block_verification_sessions.abort(bank.bank_id()),
-                None => Ok(()),
             };
             if sent.is_err() {
                 return Err(ReplayStageError::BlockVerificationStageShutdown);

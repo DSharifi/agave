@@ -57,7 +57,6 @@ use {
         vote_sender_types::{ReplayVoteMessage, ReplayVoteSender},
     },
     solana_runtime_transaction::runtime_transaction::ReplayTransaction,
-    solana_shred_version::compute_shred_version,
     solana_svm_timings::{ExecuteTimingType, ExecuteTimings, report_execute_timings},
     solana_svm_transaction::svm_message::SVMMessage,
     solana_transaction::TransactionVerificationMode,
@@ -394,7 +393,6 @@ pub(crate) fn process_blockstore_for_bank_0(
         None,
     );
     let bank0_slot = bank0.slot();
-    let hard_forks = bank0.hard_forks();
     let bank_forks = BankForks::new_rw_arc(bank0);
 
     info!("Processing ledger for slot 0...");
@@ -404,7 +402,6 @@ pub(crate) fn process_blockstore_for_bank_0(
             .unwrap()
             .get_with_scheduler(bank0_slot)
             .unwrap(),
-        compute_shred_version(&genesis_config.hash(), Some(&hard_forks)),
         blockstore,
         opts,
         transaction_status_sender,
@@ -614,31 +611,22 @@ fn confirm_full_slot(
         }
     }
 
-    let confirm = |progress: &mut ConfirmationProgress, timing: &mut ConfirmationTiming| {
-        confirm_slot(
-            blockstore,
-            bank,
-            shred_version,
-            timing,
-            progress,
-            skip_verification,
-            entry_notification_sender,
-            None,
-            opts.allow_dead_slots,
-            migration_status,
-        )
-    };
-    confirm(progress, &mut confirmation_timing)?;
+    confirm_slot(
+        blockstore,
+        bank,
+        shred_version,
+        &mut confirmation_timing,
+        progress,
+        skip_verification,
+        entry_notification_sender,
+        None,
+        opts.allow_dead_slots,
+        migration_status,
+        block_verification_sessions,
+    )?;
 
-    let entries = progress.take_entries_for_verification();
     let outcome = block_verification_sessions
-        .submit_entries(
-            bank_id,
-            slot,
-            progress.parent_bank_last_entry_hash(),
-            entries,
-        )
-        .and_then(|()| block_verification_sessions.finish(bank_id))
+        .finish(bank_id)
         .map_err(|_| BlockstoreProcessorError::BlockVerificationStageShutdown)?;
     block_verification_result(outcome)?;
     if progress.is_awaiting_verification() {
@@ -963,7 +951,6 @@ pub struct ConfirmationProgress {
     pub num_entries: usize,
     pub num_txs: usize,
     final_tick_hash: Option<Hash>,
-    entries_for_verification: Vec<EntryView<Bytes>>,
     is_awaiting_verification: bool,
     validated_footer: Option<ValidatedBlockFooter>,
 }
@@ -979,10 +966,6 @@ impl ConfirmationProgress {
 
     pub fn parent_bank_last_entry_hash(&self) -> Hash {
         self.parent_bank_last_entry_hash
-    }
-
-    pub fn take_entries_for_verification(&mut self) -> Vec<EntryView<Bytes>> {
-        std::mem::take(&mut self.entries_for_verification)
     }
 
     pub fn is_awaiting_verification(&self) -> bool {
@@ -1018,6 +1001,7 @@ pub fn confirm_slot(
     finalization_cert_sender: Option<&Sender<SmallVec<[Certificate; 2]>>>,
     allow_dead_slots: bool,
     migration_status: &MigrationStatus,
+    block_verification_sessions: &mut BlockVerificationSessions,
 ) -> result::Result<(), BlockstoreProcessorError> {
     let slot = bank.slot();
 
@@ -1094,13 +1078,22 @@ pub fn confirm_slot(
 
                 confirm_slot_entries(
                     bank,
-                    (entries, num_shreds as u64, slot_full),
+                    (&entries, num_shreds as u64, slot_full),
                     timing,
                     progress,
                     skip_verification,
                     entry_notification_sender,
                     migration_status,
                 )?;
+
+                block_verification_sessions
+                    .submit_entries(
+                        bank.bank_id(),
+                        slot,
+                        progress.parent_bank_last_entry_hash(),
+                        entries,
+                    )
+                    .map_err(|_| BlockstoreProcessorError::BlockVerificationStageShutdown)?;
             }
             ParsedBlockComponent::BlockMarker(marker) => {
                 let block_footer = match &marker {
@@ -1200,7 +1193,7 @@ pub fn block_verification_result(
 #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
 fn confirm_slot_entries(
     bank: &BankWithScheduler,
-    slot_entries_load_result: (Vec<EntryView<Bytes>>, u64, bool),
+    slot_entries_load_result: (&[EntryView<Bytes>], u64, bool),
     timing: &mut ConfirmationTiming,
     progress: &mut ConfirmationProgress,
     skip_verification: bool,
@@ -1263,7 +1256,7 @@ fn confirm_slot_entries(
 
     if !skip_verification {
         let tick_hash_count = &mut progress.tick_hash_count;
-        verify_ticks(bank, &entries, slot_full, tick_hash_count, migration_status).map_err(
+        verify_ticks(bank, entries, slot_full, tick_hash_count, migration_status).map_err(
             |err| {
                 warn!(
                     "{:#?}, slot: {}, entry len: {}, tick_height: {}, last entry: {}, \
@@ -1292,7 +1285,6 @@ fn confirm_slot_entries(
             bank.register_tick(&tick.hash);
         }
     }
-    progress.entries_for_verification.extend(entries);
 
     progress.num_shreds += num_shreds;
     progress.num_entries += num_entries;
@@ -1312,7 +1304,6 @@ fn confirm_slot_entries(
 #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
 fn process_bank_0(
     bank0: &BankWithScheduler,
-    shred_version: u16,
     blockstore: &Blockstore,
     opts: &ProcessOptions,
     transaction_status_sender: Option<&TransactionStatusSender>,
@@ -1320,22 +1311,36 @@ fn process_bank_0(
     migration_status: &MigrationStatus,
 ) -> result::Result<(), BlockstoreProcessorError> {
     assert_eq!(bank0.slot(), 0);
+    let (slot_components, completed_ranges, slot_full) = blockstore
+        .get_slot_component_views_with_shred_info(bank0.slot(), 0, opts.allow_dead_slots)
+        .map_err(|_| BlockstoreProcessorError::FailedToReplayBank0)?;
+    let last_entry_batch_index = slot_components
+        .iter()
+        .rposition(|component| matches!(component, ParsedBlockComponent::EntryBatch(_)));
+    let mut timing = ConfirmationTiming::default();
     let mut progress = ConfirmationProgress::new(bank0.last_blockhash());
-    confirm_slot(
-        blockstore,
-        bank0,
-        shred_version,
-        &mut ConfirmationTiming::default(),
-        &mut progress,
-        !opts.run_verification,
-        entry_notification_sender,
-        None,
-        opts.allow_dead_slots,
-        migration_status,
-    )
-    .map_err(|_| BlockstoreProcessorError::FailedToReplayBank0)?;
+    let mut entries = Vec::new();
+    for (ix, (completed_range, component)) in
+        completed_ranges.iter().zip(slot_components).enumerate()
+    {
+        let ParsedBlockComponent::EntryBatch(entry_batch) = component else {
+            continue;
+        };
+        let num_shreds = u64::from(completed_range.end - completed_range.start);
+        let slot_full = slot_full && Some(ix) == last_entry_batch_index;
+        confirm_slot_entries(
+            bank0,
+            (&entry_batch, num_shreds, slot_full),
+            &mut timing,
+            &mut progress,
+            !opts.run_verification,
+            entry_notification_sender,
+            migration_status,
+        )
+        .map_err(|_| BlockstoreProcessorError::FailedToReplayBank0)?;
+        entries.extend(entry_batch);
+    }
 
-    let entries = progress.take_entries_for_verification();
     let mut start_hash = progress.parent_bank_last_entry_hash();
     let all_entries_are_valid_ticks = entries.iter().all(|entry| {
         let is_valid_tick =
@@ -2152,6 +2157,7 @@ pub mod tests {
             },
             transaction_execution::TransactionStatusMessage,
         },
+        solana_shred_version::compute_shred_version,
         solana_signer::Signer,
         solana_system_interface::error::SystemError,
         solana_system_transaction as system_transaction,
@@ -4065,7 +4071,6 @@ pub mod tests {
             new_block_verification_sessions_for_tests(&bank_forks);
         process_bank_0(
             &bank0,
-            compute_shred_version(&genesis_config.hash(), None),
             &blockstore,
             &opts,
             None,
@@ -4724,25 +4729,19 @@ pub mod tests {
         let mut tx =
             system_transaction::transfer(&mint_keypair, &Pubkey::new_unique(), 1, genesis_hash);
         tx.signatures[0] = solana_signature::Signature::default();
-        let entry = Entry::new(&genesis_hash, 1, vec![tx]);
-        let mut progress = ConfirmationProgress::new(genesis_hash);
+        let entries = entry_views_for_tests(vec![Entry::new(&genesis_hash, 1, vec![tx])]);
         confirm_slot_entries(
             &bank,
-            (entry_views_for_tests(vec![entry]), 0, false),
+            (&entries, 0, false),
             &mut ConfirmationTiming::default(),
-            &mut progress,
+            &mut ConfirmationProgress::new(genesis_hash),
             false,
             None,
             &MigrationStatus::default(),
         )
         .unwrap();
         block_verification_sessions
-            .submit_entries(
-                bank.bank_id(),
-                bank.slot(),
-                genesis_hash,
-                progress.take_entries_for_verification(),
-            )
+            .submit_entries(bank.bank_id(), bank.slot(), genesis_hash, entries)
             .unwrap();
         let outcome = block_verification_sessions.finish(bank.bank_id()).unwrap();
 
@@ -5015,6 +5014,8 @@ pub mod tests {
                 .is_active(&agave_feature_set::alpenglow::id())
         );
         let bank1 = bank_forks.write().unwrap().insert(bank1);
+        let mut block_verification_sessions =
+            new_block_verification_sessions_for_tests(&bank_forks);
 
         confirm_slot(
             &blockstore,
@@ -5027,6 +5028,7 @@ pub mod tests {
             None,
             false,
             &MigrationStatus::default(),
+            &mut block_verification_sessions,
         )
         .unwrap_err();
     }
@@ -5049,6 +5051,8 @@ pub mod tests {
         let bank1 = bank_forks.write().unwrap().insert(bank1);
         let (entry_notification_sender, entry_notification_receiver) =
             bounded::<EntryNotification>(2);
+        let mut block_verification_sessions =
+            new_block_verification_sessions_for_tests(&bank_forks);
 
         confirm_slot(
             &blockstore,
@@ -5061,6 +5065,7 @@ pub mod tests {
             None,
             false,
             &MigrationStatus::post_migration_status(),
+            &mut block_verification_sessions,
         )
         .unwrap();
 
@@ -5120,6 +5125,8 @@ pub mod tests {
         let mut bank1 = Bank::new_from_parent(bank0.clone(), SlotLeader::default(), 1);
         bank1.activate_feature(&agave_feature_set::alpenglow::id());
         let bank1 = bank_forks.write().unwrap().insert(bank1);
+        let mut block_verification_sessions =
+            new_block_verification_sessions_for_tests(&bank_forks);
 
         let result = confirm_slot(
             &blockstore,
@@ -5132,6 +5139,7 @@ pub mod tests {
             None,
             false,
             &MigrationStatus::post_migration_status(),
+            &mut block_verification_sessions,
         );
         assert_matches!(
             result,
@@ -5487,16 +5495,7 @@ pub mod tests {
         let bank0 = bank_forks.read().unwrap().get_with_scheduler(0).unwrap();
         let mut block_verification_sessions =
             new_block_verification_sessions_for_tests(&bank_forks);
-        process_bank_0(
-            &bank0,
-            compute_shred_version(&genesis_config.hash(), None),
-            &blockstore,
-            &opts,
-            None,
-            None,
-            &migration_status,
-        )
-        .unwrap();
+        process_bank_0(&bank0, &blockstore, &opts, None, None, &migration_status).unwrap();
         let leader_schedule_cache = LeaderScheduleCache::new_from_bank(&bank0);
 
         assert_matches!(

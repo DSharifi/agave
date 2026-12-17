@@ -1548,6 +1548,13 @@ where
             replay_vote_sender,
         );
         let cluster_info = cluster_info_for_tests();
+        let mut block_verification_sessions =
+            BlockVerificationSessions::new(block_verification_stage::run_scheduler(
+                block_verification_stage::SchedulerConfig::default(),
+                Arc::default(),
+                bank_forks.clone(),
+                block_verification_stage::TransactionExecutionContext::default(),
+            ));
         let res = ReplayStage::replay_blockstore_into_bank(
             cluster_info.my_shred_version(),
             &process_active_banks_context,
@@ -1555,25 +1562,11 @@ where
             &bank1_progress.replay_stats,
             &bank1_progress.replay_progress,
             &finalization_cert_sender,
+            &mut block_verification_sessions,
         )
         .and_then(|replay_tx_count| {
-            let mut block_verification_sessions =
-                BlockVerificationSessions::new(block_verification_stage::run_scheduler(
-                    block_verification_stage::SchedulerConfig::default(),
-                    Arc::default(),
-                    bank_forks.clone(),
-                    block_verification_stage::TransactionExecutionContext::default(),
-                ));
-            let mut replay_progress = bank1_progress.replay_progress.write().unwrap();
-            let entries = replay_progress.take_entries_for_verification();
             let outcome = block_verification_sessions
-                .submit_entries(
-                    bank1.bank_id(),
-                    bank1.slot(),
-                    replay_progress.parent_bank_last_entry_hash(),
-                    entries,
-                )
-                .and_then(|()| block_verification_sessions.finish(bank1.bank_id()))
+                .finish(bank1.bank_id())
                 .expect("the block verification stage is running");
             blockstore_processor::block_verification_result(outcome)?;
             Ok(replay_tx_count)
@@ -6769,7 +6762,6 @@ fn test_initialize_progress_and_fork_choice_with_duplicates() {
 
     process_bank_0(
         &bank0,
-        shred_version,
         &blockstore,
         &ProcessOptions::default(),
         None,
