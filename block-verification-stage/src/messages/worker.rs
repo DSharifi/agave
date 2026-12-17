@@ -61,8 +61,8 @@ pub(crate) struct TransactionExecutionRequest {
 
 #[derive(Debug)]
 pub(crate) struct TransactionExecutionResponse {
+    pub(crate) transaction_index: usize,
     pub(crate) worker_index: usize,
-    pub(crate) transaction: Box<ReplayTransaction>,
     pub(crate) result: Result<(), TransactionExecutionError>,
     pub(crate) execute_timings: ExecuteTimings,
 }

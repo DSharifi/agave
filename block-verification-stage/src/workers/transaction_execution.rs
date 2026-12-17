@@ -51,8 +51,8 @@ pub(crate) fn execute_transaction(
         &mut execute_timings,
     );
     TransactionExecutionResponse {
+        transaction_index,
         worker_index,
-        transaction,
         result,
         execute_timings,
     }
