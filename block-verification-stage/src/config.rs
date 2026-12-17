@@ -1,16 +1,14 @@
-use std::num::NonZeroUsize;
+use std::{num::NonZeroUsize, thread};
 
 const DEFAULT_REPLAY_TO_BLOCK_VERIFICATION_CHANNEL_SIZE: usize = 2048;
 const DEFAULT_BLOCK_VERIFICATION_TO_REPLAY_CHANNEL_SIZE: usize = 2048;
-const DEFAULT_NUM_ENTRY_HASH_WORKERS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
+const DEFAULT_NUM_ENTRY_HASH_WORKERS: NonZeroUsize = NonZeroUsize::new(1).unwrap();
 const DEFAULT_MAX_ENTRY_HASH_VERIFICATIONS_IN_FLIGHT: NonZeroUsize =
     NonZeroUsize::new(4096).unwrap();
-const DEFAULT_NUM_SIGNATURE_WORKERS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
-const DEFAULT_MAX_SIGNATURE_VERIFICATIONS_IN_FLIGHT: NonZeroUsize =
-    NonZeroUsize::new(4096).unwrap();
-const DEFAULT_NUM_TRANSACTION_CHECK_WORKERS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
-const DEFAULT_MAX_TRANSACTION_CHECKS_IN_FLIGHT: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
-const DEFAULT_NUM_TRANSACTION_EXECUTION_WORKERS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
+const DEFAULT_MAX_SIGNATURE_VERIFICATIONS_IN_FLIGHT: NonZeroUsize = NonZeroUsize::new(512).unwrap();
+const DEFAULT_NUM_TRANSACTION_CHECK_WORKERS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
+const DEFAULT_MAX_TRANSACTION_CHECKS_IN_FLIGHT: NonZeroUsize = NonZeroUsize::new(512).unwrap();
+const CPUS_PER_SIGNATURE_AND_EXECUTION_WORKER: usize = 4;
 const DEFAULT_MAX_TRANSACTION_EXECUTIONS_IN_FLIGHT_PER_WORKER: NonZeroUsize =
     NonZeroUsize::new(16).unwrap();
 const DEFAULT_MAX_TRANSACTIONS_SCANNED_PER_DISPATCH: NonZeroUsize = NonZeroUsize::new(128).unwrap();
@@ -33,6 +31,10 @@ pub struct SchedulerConfig {
 
 impl Default for SchedulerConfig {
     fn default() -> Self {
+        let num_cpus = thread::available_parallelism().map_or(1, NonZeroUsize::get);
+        let num_signature_and_execution_workers =
+            NonZeroUsize::new(num_cpus / CPUS_PER_SIGNATURE_AND_EXECUTION_WORKER)
+                .unwrap_or(NonZeroUsize::MIN);
         Self {
             replay_to_block_verification_channel_size:
                 DEFAULT_REPLAY_TO_BLOCK_VERIFICATION_CHANNEL_SIZE,
@@ -40,11 +42,11 @@ impl Default for SchedulerConfig {
                 DEFAULT_BLOCK_VERIFICATION_TO_REPLAY_CHANNEL_SIZE,
             num_entry_hash_workers: DEFAULT_NUM_ENTRY_HASH_WORKERS,
             max_entry_hash_verifications_in_flight: DEFAULT_MAX_ENTRY_HASH_VERIFICATIONS_IN_FLIGHT,
-            num_signature_workers: DEFAULT_NUM_SIGNATURE_WORKERS,
+            num_signature_workers: num_signature_and_execution_workers,
             max_signature_verifications_in_flight: DEFAULT_MAX_SIGNATURE_VERIFICATIONS_IN_FLIGHT,
             num_transaction_check_workers: DEFAULT_NUM_TRANSACTION_CHECK_WORKERS,
             max_transaction_checks_in_flight: DEFAULT_MAX_TRANSACTION_CHECKS_IN_FLIGHT,
-            num_transaction_execution_workers: DEFAULT_NUM_TRANSACTION_EXECUTION_WORKERS,
+            num_transaction_execution_workers: num_signature_and_execution_workers,
             max_transaction_executions_in_flight_per_worker:
                 DEFAULT_MAX_TRANSACTION_EXECUTIONS_IN_FLIGHT_PER_WORKER,
             max_transactions_scanned_per_dispatch: DEFAULT_MAX_TRANSACTIONS_SCANNED_PER_DISPATCH,
