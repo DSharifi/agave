@@ -36,7 +36,13 @@ pub(crate) struct EntryHashVerificationRequest {
 
 #[derive(Debug)]
 pub(crate) struct SignatureVerificationRequest {
-    pub(crate) transaction: UnsanitizedTransactionView<Bytes>,
+    pub(crate) transactions: Vec<UnsanitizedTransactionView<Bytes>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct SignatureVerificationResponse {
+    pub(crate) num_transactions: usize,
+    pub(crate) verified: bool,
 }
 
 #[derive(Debug)]
