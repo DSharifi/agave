@@ -455,21 +455,15 @@ impl BlockVerificationScheduler {
                     .release_outcome()
                     .expect("extract_if only yields states whose release_outcome() is Some");
                 (state, verification_status)
-            });
+            })
+            .collect::<Vec<_>>();
 
-        for (block_verification_state, verification_status) in completed_blocks {
-            let num_transactions = block_verification_state.transaction_execution_states.len();
-            block_verification_state.metrics.report(
-                block_verification_state.bank_id,
-                block_verification_state.slot,
-                num_transactions,
-                &verification_status,
-            );
+        for (block_verification_state, verification_status) in &completed_blocks {
             self.buffered_replay_response_messages
                 .push_back(BlockVerificationToReplayMessage {
                     slot: block_verification_state.slot,
                     bank_id: block_verification_state.bank_id,
-                    verification_status,
+                    verification_status: verification_status.clone(),
                 });
         }
 
@@ -484,6 +478,18 @@ impl BlockVerificationScheduler {
                     return Err(DisconnectedResponseChannel);
                 }
             }
+        }
+
+        // Replay waits for these outcomes, so they are sent before the metrics of their blocks are
+        // reported.
+        for (block_verification_state, verification_status) in completed_blocks {
+            let num_transactions = block_verification_state.transaction_execution_states.len();
+            block_verification_state.metrics.report(
+                block_verification_state.bank_id,
+                block_verification_state.slot,
+                num_transactions,
+                &verification_status,
+            );
         }
 
         Ok(())

@@ -10,7 +10,7 @@ pub struct BlockVerificationToReplayMessage {
     pub verification_status: BlockVerificationOutcome,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlockVerificationOutcome {
     Verified,
     VerificationFailed(VerificationFailureReason),
