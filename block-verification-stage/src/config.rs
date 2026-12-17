@@ -6,6 +6,7 @@ const DEFAULT_NUM_ENTRY_HASH_WORKERS: NonZeroUsize = NonZeroUsize::new(1).unwrap
 const DEFAULT_MAX_ENTRY_HASH_VERIFICATIONS_IN_FLIGHT: NonZeroUsize =
     NonZeroUsize::new(4096).unwrap();
 const DEFAULT_MAX_SIGNATURE_VERIFICATIONS_IN_FLIGHT: NonZeroUsize = NonZeroUsize::new(512).unwrap();
+const DEFAULT_MAX_SIGNATURES_PER_VERIFICATION_REQUEST: NonZeroUsize = NonZeroUsize::new(8).unwrap();
 const DEFAULT_NUM_TRANSACTION_CHECK_WORKERS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 const DEFAULT_MAX_TRANSACTION_CHECKS_IN_FLIGHT: NonZeroUsize = NonZeroUsize::new(512).unwrap();
 const CPUS_PER_SIGNATURE_AND_EXECUTION_WORKER: usize = 4;
@@ -20,6 +21,7 @@ pub struct SchedulerConfig {
     pub max_entry_hash_verifications_in_flight: NonZeroUsize,
     pub num_signature_workers: NonZeroUsize,
     pub max_signature_verifications_in_flight: NonZeroUsize,
+    pub max_signatures_per_verification_request: NonZeroUsize,
     pub num_transaction_check_workers: NonZeroUsize,
     pub max_transaction_checks_in_flight: NonZeroUsize,
     pub num_transaction_execution_workers: NonZeroUsize,
@@ -41,6 +43,8 @@ impl Default for SchedulerConfig {
             max_entry_hash_verifications_in_flight: DEFAULT_MAX_ENTRY_HASH_VERIFICATIONS_IN_FLIGHT,
             num_signature_workers: num_signature_and_execution_workers,
             max_signature_verifications_in_flight: DEFAULT_MAX_SIGNATURE_VERIFICATIONS_IN_FLIGHT,
+            max_signatures_per_verification_request:
+                DEFAULT_MAX_SIGNATURES_PER_VERIFICATION_REQUEST,
             num_transaction_check_workers: DEFAULT_NUM_TRANSACTION_CHECK_WORKERS,
             max_transaction_checks_in_flight: DEFAULT_MAX_TRANSACTION_CHECKS_IN_FLIGHT,
             num_transaction_execution_workers: num_signature_and_execution_workers,

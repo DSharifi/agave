@@ -11,9 +11,9 @@ use {
             },
             worker::{
                 CheckedTransaction, EntryHashVerificationRequest, SignatureVerificationRequest,
-                TransactionCheckError, TransactionCheckRequest, TransactionExecutionError,
-                TransactionExecutionRequest, TransactionExecutionResponse, WorkerRequest,
-                WorkerResponse,
+                SignatureVerificationResponse, TransactionCheckError, TransactionCheckRequest,
+                TransactionExecutionError, TransactionExecutionRequest,
+                TransactionExecutionResponse, WorkerRequest, WorkerResponse,
             },
         },
         metrics::BlockVerificationMetrics,
@@ -38,6 +38,7 @@ use {
     std::{
         collections::VecDeque,
         iter, mem,
+        num::NonZeroUsize,
         sync::{
             Arc, RwLock,
             atomic::{AtomicBool, Ordering},
@@ -47,7 +48,8 @@ use {
 };
 
 type EntryHashVerificationQueue = VerificationQueue<EntryHashVerificationRequest, bool>;
-type SignatureVerificationQueue = VerificationQueue<SignatureVerificationRequest, bool>;
+type SignatureVerificationQueue =
+    VerificationQueue<SignatureVerificationRequest, SignatureVerificationResponse>;
 type TransactionCheckQueue =
     VerificationQueue<TransactionCheckRequest, Result<CheckedTransaction, TransactionCheckError>>;
 type TransactionExecutionQueues =
@@ -93,6 +95,7 @@ pub(super) struct BlockVerificationScheduler {
     workers_shutdown_signal: ShutdownOnDrop,
 
     blocks_in_progress: Vec<BlockVerificationState>,
+    max_signatures_per_verification_request: usize,
 
     entry_hash_verification_workers: VerificationWorkers,
     signature_verification_workers: VerificationWorkers,
@@ -201,6 +204,7 @@ impl BlockVerificationScheduler {
             signature_verification_workers,
             transaction_check_workers,
             transaction_execution_workers,
+            scheduler_config.max_signatures_per_verification_request,
         );
 
         let scheduler_thread_join_handle =
@@ -227,6 +231,7 @@ impl BlockVerificationScheduler {
         signature_verification_workers: VerificationWorkers,
         transaction_check_workers: VerificationWorkers,
         transaction_execution_workers: VerificationWorkers,
+        max_signatures_per_verification_request: NonZeroUsize,
     ) -> Self {
         Self {
             replay_message_receiver,
@@ -238,6 +243,7 @@ impl BlockVerificationScheduler {
             shutdown_signal,
             workers_shutdown_signal,
             blocks_in_progress: Vec::new(),
+            max_signatures_per_verification_request: max_signatures_per_verification_request.get(),
             buffered_replay_response_messages: VecDeque::new(),
             buffered_signature_verification_requests: VecDeque::new(),
             buffered_transaction_check_requests: VecDeque::new(),
@@ -494,15 +500,26 @@ impl BlockVerificationScheduler {
                  transactions of one entry",
             );
 
-        let mut requests =
-            entry_view
-                .transactions
-                .iter()
-                .cloned()
-                .map(|transaction| WorkerRequest {
-                    bank_id,
-                    request: SignatureVerificationRequest { transaction },
-                });
+        let max_signatures_per_request = self.max_signatures_per_verification_request;
+        let mut transactions = entry_view.transactions.iter().cloned().peekable();
+        let mut requests = iter::from_fn(|| {
+            let first_transaction = transactions.next()?;
+            let mut num_signatures = first_transaction.signatures().len();
+            let mut request_transactions = vec![first_transaction];
+            while let Some(transaction) = transactions.next_if(|transaction| {
+                num_signatures.saturating_add(transaction.signatures().len())
+                    <= max_signatures_per_request
+            }) {
+                num_signatures = num_signatures.saturating_add(transaction.signatures().len());
+                request_transactions.push(transaction);
+            }
+            Some(WorkerRequest {
+                bank_id,
+                request: SignatureVerificationRequest {
+                    transactions: request_transactions,
+                },
+            })
+        });
 
         for request in requests.by_ref() {
             if let Err(request) = self.signature_verification_queue.try_send(request) {
@@ -615,8 +632,12 @@ impl BlockVerificationScheduler {
         WorkerResponse {
             bank_id,
             elapsed,
-            response: verified,
-        }: WorkerResponse<bool>,
+            response:
+                SignatureVerificationResponse {
+                    num_transactions,
+                    verified,
+                },
+        }: WorkerResponse<SignatureVerificationResponse>,
     ) {
         self.signature_verification_queue.complete_request();
 
@@ -632,7 +653,7 @@ impl BlockVerificationScheduler {
 
         progress_tracker.signature_jobs_pending = progress_tracker
             .signature_jobs_pending
-            .checked_sub(1)
+            .checked_sub(num_transactions)
             .expect("each response for a block answers a request counted as pending when sent");
 
         if !verified && block_verification_state.tracking_state == BlockTrackingState::InProgress {
@@ -948,6 +969,7 @@ mod tests {
     const SLOT: Slot = 120;
     const ENTRY_HASH_VERIFICATION_QUEUE_SIZE: usize = 8;
     const SIGNATURE_VERIFICATION_QUEUE_SIZE: usize = 4;
+    const MAX_SIGNATURES_PER_VERIFICATION_REQUEST: NonZeroUsize = NonZeroUsize::new(2).unwrap();
     const TRANSACTION_CHECK_QUEUE_SIZE: usize = 6;
     const NUM_TRANSACTION_EXECUTION_WORKERS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
     const TRANSACTION_EXECUTION_QUEUE_SIZE: NonZeroUsize = NonZeroUsize::new(2).unwrap();
@@ -1001,6 +1023,7 @@ mod tests {
                 VerificationWorkers::none(),
                 VerificationWorkers::none(),
                 VerificationWorkers::none(),
+                MAX_SIGNATURES_PER_VERIFICATION_REQUEST,
             );
 
             Self {
@@ -1076,7 +1099,10 @@ mod tests {
                 .handle_signature_verification_response(WorkerResponse {
                     bank_id: request.bank_id,
                     elapsed: Duration::ZERO,
-                    response: verified,
+                    response: SignatureVerificationResponse {
+                        num_transactions: request.request.transactions.len(),
+                        verified,
+                    },
                 });
             self.scheduler.try_flush_completed_blocks().unwrap();
         }
@@ -1580,6 +1606,50 @@ mod tests {
             Instruction::new_with_bytes(Pubkey::new_unique(), &[], instruction_accounts);
         let message = Message::new(&[instruction], Some(&payer.pubkey()));
         Transaction::new(&[&payer], message, Hash::default())
+    }
+
+    #[test_case(&[1, 1, 1], &[2, 1]; "transactions share a request up to the signature limit")]
+    #[test_case(&[2, 1], &[1, 1]; "a transaction that would pass the limit starts a new request")]
+    #[test_case(&[1, 3, 1], &[1, 1, 1]; "a transaction over the limit has a request of its own")]
+    fn consecutive_transactions_of_an_entry_share_a_signature_verification_request(
+        num_signatures_per_transaction: &[usize],
+        expected_num_transactions_per_request: &[usize],
+    ) {
+        let mut scheduler = ManuallyDrivenScheduler::new();
+        let transaction_with_signatures = |&num_signatures: &usize| {
+            let signers: Vec<Keypair> = iter::repeat_with(Keypair::new)
+                .take(num_signatures)
+                .collect();
+            let instruction_accounts = signers
+                .iter()
+                .map(|signer| AccountMeta::new(signer.pubkey(), true))
+                .collect();
+            let instruction =
+                Instruction::new_with_bytes(Pubkey::new_unique(), &[], instruction_accounts);
+            let payer = signers.first().map(Keypair::pubkey);
+            let message = Message::new(&[instruction], payer.as_ref());
+            let signers: Vec<&Keypair> = signers.iter().collect();
+            Transaction::new(&signers, message, Hash::default())
+        };
+        let transactions = num_signatures_per_transaction
+            .iter()
+            .map(transaction_with_signatures)
+            .collect();
+
+        scheduler.begin_block(BANK_ID, SLOT, PARENT_BANK_LAST_ENTRY_HASH);
+        scheduler.submit_entries(
+            BANK_ID,
+            entry_views_for_tests(vec![next_entry(&Hash::default(), 1, transactions)]),
+        );
+
+        let num_transactions_per_request: Vec<usize> =
+            iter::from_fn(|| scheduler.signature_verification_request_consumer.try_read())
+                .map(|request| request.request.transactions.len())
+                .collect();
+        assert_eq!(
+            num_transactions_per_request,
+            expected_num_transactions_per_request
+        );
     }
 
     #[test_case(
