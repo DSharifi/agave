@@ -1568,7 +1568,11 @@ where
             let outcome = block_verification_sessions
                 .finish(bank1.bank_id())
                 .expect("the block verification stage is running");
-            blockstore_processor::block_verification_result(outcome)?;
+            bank1_progress
+                .replay_progress
+                .write()
+                .unwrap()
+                .process_verification_outcome(outcome)?;
             Ok(replay_tx_count)
         });
         let max_complete_transaction_status_slot = Arc::new(AtomicU64::default());

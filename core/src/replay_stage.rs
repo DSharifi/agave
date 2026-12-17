@@ -4338,7 +4338,8 @@ impl ReplayStage {
             let Some(outcome) = block_verification_sessions.take_outcome(bank.bank_id()) else {
                 continue;
             };
-            let completed = blockstore_processor::block_verification_result(outcome)
+            let completed = replay_progress
+                .process_verification_outcome(outcome)
                 .and_then(|()| replay_progress.complete_verification(&bank));
             if let Err(err) = completed {
                 replay_result.replay_result = Some(Err(err));

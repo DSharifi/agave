@@ -17,7 +17,10 @@ use {
     agave_votor_messages::{
         certificate::Certificate, consensus_message::BlockId, migration::MigrationStatus,
     },
-    block_verification_stage::messages::{BlockVerificationOutcome, VerificationFailureReason},
+    block_verification_stage::{
+        messages::{BlockVerificationOutcome, VerificationFailureReason},
+        stage::FooterCheck,
+    },
     bytes::Bytes,
     chrono_humanize::{Accuracy, HumanTime, Tense},
     crossbeam_channel::Sender,
@@ -45,7 +48,7 @@ use {
         bank::{Bank, BankId, NewBankOptions},
         bank_forks::BankForks,
         block_component_processor::{
-            BlockComponentProcessorError, PendingBlockFooter, ValidatedBlockFooter,
+            BlockComponentProcessorError, BlockFooterAwaitingChecks, ValidatedBlockFooter,
         },
         commitment::VOTE_THRESHOLD_SIZE,
         installed_scheduler_pool::BankWithScheduler,
@@ -651,7 +654,7 @@ fn confirm_full_slot(
     let outcome = block_verification_sessions
         .finish(bank_id)
         .map_err(|_| BlockstoreProcessorError::BlockVerificationStageShutdown)?;
-    block_verification_result(outcome)?;
+    progress.process_verification_outcome(outcome)?;
     if progress.is_awaiting_verification() {
         progress.complete_verification(bank)?;
     }
@@ -975,7 +978,14 @@ pub struct ConfirmationProgress {
     pub num_txs: usize,
     final_tick_hash: Option<Hash>,
     is_awaiting_verification: bool,
-    validated_footer: Option<ValidatedBlockFooter>,
+    pending_footer: Option<PendingFooter>,
+}
+
+struct PendingFooter {
+    footer: BlockFooterAwaitingChecks,
+    num_shreds_before_footer: u64,
+    entry_notification_sender: Option<EntryNotifierSender>,
+    entry_notifications: Vec<EntryNotification>,
 }
 
 impl ConfirmationProgress {
@@ -995,11 +1005,26 @@ impl ConfirmationProgress {
         self.is_awaiting_verification
     }
 
+    pub fn process_verification_outcome(
+        &mut self,
+        outcome: BlockVerificationOutcome,
+    ) -> result::Result<(), BlockstoreProcessorError> {
+        if outcome
+            == BlockVerificationOutcome::VerificationFailed(
+                VerificationFailureReason::InvalidBlockFooter,
+            )
+        {
+            self.resolve_footer()?;
+        }
+        block_verification_result(outcome)
+    }
+
     pub fn complete_verification(
         &mut self,
         bank: &BankWithScheduler,
     ) -> result::Result<(), BlockstoreProcessorError> {
-        if let Some(validated_footer) = self.validated_footer.take() {
+        let validated_footer = self.resolve_footer()?;
+        if let Some(validated_footer) = validated_footer {
             validated_footer.apply(bank)?;
         }
         let final_tick_hash = self
@@ -1009,6 +1034,39 @@ impl ConfirmationProgress {
         bank.register_tick(&final_tick_hash);
         self.is_awaiting_verification = false;
         Ok(())
+    }
+
+    fn resolve_footer(
+        &mut self,
+    ) -> result::Result<Option<ValidatedBlockFooter>, BlockstoreProcessorError> {
+        let Some(PendingFooter {
+            footer,
+            num_shreds_before_footer,
+            entry_notification_sender,
+            entry_notifications,
+        }) = self.pending_footer.take()
+        else {
+            return Ok(None);
+        };
+        let validated_footer = match footer.resolve() {
+            Ok(validated_footer) => validated_footer,
+            Err(err) => {
+                // As when the footer was verified while it was replayed, replay stops before it.
+                // Whether an UpdateParent can still recover the slot depends on where it stopped.
+                self.num_shreds = num_shreds_before_footer;
+                return Err(err.into());
+            }
+        };
+        if let Some(entry_notification_sender) = entry_notification_sender {
+            for entry_notification in entry_notifications {
+                if let Err(err) =
+                    send_entry_notification(&entry_notification_sender, entry_notification)
+                {
+                    warn!("entry_notification_sender send failed: {err:?}");
+                }
+            }
+        }
+        Ok(Some(validated_footer))
     }
 }
 
@@ -1136,14 +1194,7 @@ pub fn confirm_slot(
                 if let Some(parent_bank) = bank.parent() {
                     let allow_initial_update_parent =
                         replay_starts_at_update_parent && marker.is_update_parent();
-                    let resolve_running_checks = |footer: PendingBlockFooter| {
-                        let (certificate_checks, footer) = footer.into_checks();
-                        for check in certificate_checks {
-                            check();
-                        }
-                        footer.resolve()
-                    };
-                    let validated_footer = processor
+                    let footer = processor
                         .on_marker(
                             bank,
                             parent_bank,
@@ -1153,7 +1204,6 @@ pub fn confirm_slot(
                             finalization_cert_sender,
                             migration_status,
                         )
-                        .and_then(|footer| footer.map(resolve_running_checks).transpose())
                         .inspect_err(|err| {
                             if !matches!(
                                 err,
@@ -1167,24 +1217,37 @@ pub fn confirm_slot(
                                 );
                             }
                         })?;
-                    if validated_footer.is_some() {
-                        progress.validated_footer = validated_footer;
-                    }
-                    if let Some(block_footer) = block_footer
-                        && let Some(entry_notification_sender) = entry_notification_sender
-                        && let Err(err) = send_entry_notification(
-                            entry_notification_sender,
-                            EntryNotification::BlockFooter {
+                    let footer_notification =
+                        block_footer.map(|block_footer| EntryNotification::BlockFooter {
+                            slot,
+                            bank_id: bank.bank_id(),
+                            block_footer: Box::new(block_footer),
+                        });
+                    if let Some(footer) = footer {
+                        let (certificate_checks, footer) = footer.into_checks();
+                        let footer_checks = certificate_checks
+                            .into_iter()
+                            .map(FooterCheck::new)
+                            .collect();
+                        block_verification_sessions
+                            .submit_footer_checks(
+                                bank.bank_id(),
                                 slot,
-                                bank_id: bank.bank_id(),
-                                block_footer: Box::new(block_footer),
-                            },
-                        )
-                    {
-                        warn!(
-                            "Slot {slot} block footer entry_notification_sender send failed: \
-                             {err:?}"
-                        );
+                                progress.parent_bank_last_entry_hash(),
+                                footer_checks,
+                            )
+                            .map_err(|_| {
+                                BlockstoreProcessorError::BlockVerificationStageShutdown
+                            })?;
+                        progress.pending_footer = Some(PendingFooter {
+                            footer,
+                            num_shreds_before_footer: progress.num_shreds,
+                            entry_notification_sender: entry_notification_sender.cloned(),
+                            entry_notifications: footer_notification
+                                .filter(|_| entry_notification_sender.is_some())
+                                .into_iter()
+                                .collect(),
+                        });
                     }
                 }
                 progress.num_shreds += num_shreds as u64;
@@ -1201,7 +1264,7 @@ pub fn confirm_slot(
     Ok(())
 }
 
-pub fn block_verification_result(
+fn block_verification_result(
     outcome: BlockVerificationOutcome,
 ) -> result::Result<(), BlockstoreProcessorError> {
     let failure_reason = match outcome {
@@ -1270,16 +1333,18 @@ fn confirm_slot_entries(
         .map(|(i, entry)| {
             if let Some(entry_notification_sender) = entry_notification_sender {
                 let entry_index = progress.num_entries.saturating_add(i);
-                if let Err(err) = send_entry_notification(
-                    entry_notification_sender,
-                    EntryNotification::Entry {
-                        slot,
-                        bank_id,
-                        index: entry_index,
-                        entry: entry.into(),
-                        starting_transaction_index: entry_tx_starting_index,
-                    },
-                ) {
+                let entry_notification = EntryNotification::Entry {
+                    slot,
+                    bank_id,
+                    index: entry_index,
+                    entry: entry.into(),
+                    starting_transaction_index: entry_tx_starting_index,
+                };
+                if let Some(pending_footer) = progress.pending_footer.as_mut() {
+                    pending_footer.entry_notifications.push(entry_notification);
+                } else if let Err(err) =
+                    send_entry_notification(entry_notification_sender, entry_notification)
+                {
                     warn!(
                         "Slot {slot}, entry {entry_index} entry_notification_sender send failed: \
                          {err:?}"
@@ -5116,13 +5181,14 @@ pub mod tests {
             bounded::<EntryNotification>(2);
         let mut block_verification_sessions =
             new_block_verification_sessions_for_tests(&bank_forks);
+        let mut progress = ConfirmationProgress::new(bank0.last_blockhash());
 
         confirm_slot(
             &blockstore,
             &bank1,
             compute_shred_version(&genesis_config.hash(), None),
             &mut ConfirmationTiming::default(),
-            &mut ConfirmationProgress::new(bank0.last_blockhash()),
+            &mut progress,
             true,
             Some(&entry_notification_sender),
             None,
@@ -5132,6 +5198,9 @@ pub mod tests {
             None,
         )
         .unwrap();
+        let outcome = block_verification_sessions.finish(bank1.bank_id()).unwrap();
+        progress.process_verification_outcome(outcome).unwrap();
+        progress.resolve_footer().unwrap();
 
         let EntryNotification::BlockFooter {
             slot,

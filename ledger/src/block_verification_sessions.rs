@@ -3,7 +3,7 @@ use {
         messages::{BlockVerificationOutcome, BlockVerificationToReplayMessage},
         stage::{
             Aborted, AllEntriesSubmitted, BlockVerificationSession, BlockVerificationStage,
-            SchedulerShutdownError, Started,
+            FooterCheck, SchedulerShutdownError, Started,
         },
     },
     bytes::Bytes,
@@ -43,6 +43,36 @@ impl BlockVerificationSessions {
         parent_bank_last_entry_hash: Hash,
         entry_views: impl IntoIterator<Item = EntryView<Bytes>>,
     ) -> Result<(), SchedulerShutdownError> {
+        let Some(session) = self.started_session(bank_id, slot, parent_bank_last_entry_hash)?
+        else {
+            return Ok(());
+        };
+        for entry_view in entry_views {
+            session.submit_entry(entry_view)?;
+        }
+        Ok(())
+    }
+
+    pub fn submit_footer_checks(
+        &mut self,
+        bank_id: BankId,
+        slot: Slot,
+        parent_bank_last_entry_hash: Hash,
+        footer_checks: Vec<FooterCheck>,
+    ) -> Result<(), SchedulerShutdownError> {
+        let Some(session) = self.started_session(bank_id, slot, parent_bank_last_entry_hash)?
+        else {
+            return Ok(());
+        };
+        session.submit_footer_checks(footer_checks)
+    }
+
+    fn started_session(
+        &mut self,
+        bank_id: BankId,
+        slot: Slot,
+        parent_bank_last_entry_hash: Hash,
+    ) -> Result<Option<&BlockVerificationSession<Started>>, SchedulerShutdownError> {
         self.record_ready_outcomes();
 
         if !self.is_tracked(bank_id) {
@@ -53,17 +83,10 @@ impl BlockVerificationSessions {
             self.started.push(session);
         }
 
-        let Some(session) = self
+        Ok(self
             .started
             .iter()
-            .find(|session| session.bank_id() == bank_id)
-        else {
-            return Ok(());
-        };
-        for entry_view in entry_views {
-            session.submit_entry(entry_view)?;
-        }
-        Ok(())
+            .find(|session| session.bank_id() == bank_id))
     }
 
     pub fn take_outcome(&mut self, bank_id: BankId) -> Option<BlockVerificationOutcome> {
