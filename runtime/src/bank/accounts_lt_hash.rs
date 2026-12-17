@@ -440,8 +440,7 @@ impl AccountsLtHashAsyncProgress {
     /// Signals to the accounts lt hash manager that this bank has reached the end
     /// of its slot and needs all of its account updates as soon as possible.
     ///
-    /// Replay signals when it loads the slot's last entries, before executing them,
-    /// so updates may still follow. The manager then flushes those updates without
+    /// Updates may still follow the signal. The manager then flushes them without
     /// waiting to dedup them.
     pub fn set_is_at_end_of_slot(&self) {
         if !self.is_at_end_of_slot.swap(true, Ordering::Relaxed) {

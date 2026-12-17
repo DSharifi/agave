@@ -1,5 +1,8 @@
 use {
-    crate::messages::worker::{CheckedTransaction, TransactionCheckError, TransactionCheckRequest},
+    crate::{
+        messages::worker::{CheckedTransaction, TransactionCheckError, TransactionCheckRequest},
+        utils::find_bank,
+    },
     solana_accounts_db::bank_id::BankId,
     solana_runtime::bank_forks::BankForks,
     solana_svm_transaction::svm_message::SVMMessage,
@@ -21,12 +24,7 @@ pub(crate) fn check_transaction(
         transaction,
     }: TransactionCheckRequest,
 ) -> Result<CheckedTransaction, TransactionCheckError> {
-    let bank = bank_forks
-        .read()
-        .unwrap()
-        .get(slot)
-        .filter(|bank| bank.bank_id() == bank_id)
-        .ok_or(TransactionCheckError::BankNotFound)?;
+    let bank = find_bank(bank_forks, slot, bank_id).ok_or(TransactionCheckError::BankNotFound)?;
 
     let replay_transaction = bank
         .verify_transaction(transaction, TransactionVerificationMode::HashOnly)

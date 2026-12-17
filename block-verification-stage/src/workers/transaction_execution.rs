@@ -1,6 +1,9 @@
 use {
-    crate::messages::worker::{
-        TransactionExecutionError, TransactionExecutionRequest, TransactionExecutionResponse,
+    crate::{
+        messages::worker::{
+            TransactionExecutionError, TransactionExecutionRequest, TransactionExecutionResponse,
+        },
+        utils::find_bank,
     },
     solana_accounts_db::bank_id::BankId,
     solana_clock::Slot,
@@ -67,12 +70,8 @@ fn execute(
     transaction: &ReplayTransaction,
     execute_timings: &mut ExecuteTimings,
 ) -> Result<(), TransactionExecutionError> {
-    let bank = bank_forks
-        .read()
-        .unwrap()
-        .get(slot)
-        .filter(|bank| bank.bank_id() == bank_id)
-        .ok_or(TransactionExecutionError::BankNotFound)?;
+    let bank =
+        find_bank(bank_forks, slot, bank_id).ok_or(TransactionExecutionError::BankNotFound)?;
 
     let batch = TransactionBatchWithIndexes {
         batch: bank.prepare_unlocked_batch_from_single_tx(transaction),

@@ -18,7 +18,7 @@ use {
         },
         metrics::BlockVerificationMetrics,
         stage::BlockVerificationStage,
-        utils::ShutdownOnDrop,
+        utils::{ShutdownOnDrop, find_bank},
         workers::{
             PerWorkerQueues, VerificationQueue, VerificationWorkers, entry_hash_verification,
             signature_verification, transaction_check,
@@ -94,6 +94,7 @@ pub(super) struct BlockVerificationScheduler {
     shutdown_signal: Arc<AtomicBool>,
     workers_shutdown_signal: ShutdownOnDrop,
 
+    bank_forks: Arc<RwLock<BankForks>>,
     blocks_in_progress: Vec<BlockVerificationState>,
     max_signatures_per_verification_request: usize,
     signature_worker_levels: SignatureWorkerLevels,
@@ -193,13 +194,16 @@ impl BlockVerificationScheduler {
             workers_shutdown_signal.signal().clone(),
             transaction_execution_request_consumers,
             transaction_execution_response_sender,
-            move |bank_id, request| {
-                transaction_execution::execute_transaction(
-                    &bank_forks,
-                    &transaction_execution_context,
-                    bank_id,
-                    request,
-                )
+            {
+                let bank_forks = bank_forks.clone();
+                move |bank_id, request| {
+                    transaction_execution::execute_transaction(
+                        &bank_forks,
+                        &transaction_execution_context,
+                        bank_id,
+                        request,
+                    )
+                }
             },
         );
 
@@ -212,6 +216,7 @@ impl BlockVerificationScheduler {
             transaction_execution_queues,
             shutdown_signal,
             workers_shutdown_signal,
+            bank_forks,
             entry_hash_verification_workers,
             signature_verification_workers,
             transaction_check_workers,
@@ -240,6 +245,7 @@ impl BlockVerificationScheduler {
         transaction_execution_queues: TransactionExecutionQueues,
         shutdown_signal: Arc<AtomicBool>,
         workers_shutdown_signal: ShutdownOnDrop,
+        bank_forks: Arc<RwLock<BankForks>>,
         entry_hash_verification_workers: VerificationWorkers,
         signature_verification_workers: VerificationWorkers,
         transaction_check_workers: VerificationWorkers,
@@ -256,6 +262,7 @@ impl BlockVerificationScheduler {
             transaction_execution_queues,
             shutdown_signal,
             workers_shutdown_signal,
+            bank_forks,
             blocks_in_progress: Vec::new(),
             max_signatures_per_verification_request: max_signatures_per_verification_request.get(),
             signature_worker_levels,
@@ -640,7 +647,11 @@ impl BlockVerificationScheduler {
         &mut self,
         AllEntriesSubmittedMessage { bank_id }: AllEntriesSubmittedMessage,
     ) {
-        let Some(block_verification_state) = self.block_verification_state_mut(bank_id) else {
+        let Some(block_verification_state) = self
+            .blocks_in_progress
+            .iter_mut()
+            .find(|state| state.bank_id == bank_id)
+        else {
             // The block already failed verification
             return;
         };
@@ -648,6 +659,14 @@ impl BlockVerificationScheduler {
         block_verification_state
             .progress_tracker
             .all_entries_are_submitted = true;
+
+        if block_verification_state.tracking_state == BlockTrackingState::InProgress
+            && block_verification_state.num_transactions_sent
+                == block_verification_state.transaction_execution_states.len()
+            && let Some(bank) = find_bank(&self.bank_forks, block_verification_state.slot, bank_id)
+        {
+            bank.set_accounts_lt_hash_async_progress_is_at_end();
+        }
     }
 
     fn handle_entry_hash_verification_response(
@@ -896,6 +915,20 @@ impl BlockVerificationScheduler {
                 };
                 self.transaction_execution_queues
                     .send(worker_index, request);
+
+                if block_verification_state.num_transactions_sent
+                    == transaction_execution_states.len()
+                    && block_verification_state
+                        .progress_tracker
+                        .all_entries_are_submitted
+                    && let Some(bank) = find_bank(
+                        &self.bank_forks,
+                        block_verification_state.slot,
+                        block_verification_state.bank_id,
+                    )
+                {
+                    bank.set_accounts_lt_hash_async_progress_is_at_end();
+                }
             }
         }
     }
@@ -1114,6 +1147,7 @@ mod tests {
                 transaction_execution_queues,
                 Arc::new(AtomicBool::new(false)),
                 ShutdownOnDrop::from(Arc::new(AtomicBool::new(false))),
+                BankForks::new_rw_arc(Bank::default_for_tests()),
                 VerificationWorkers::none(),
                 VerificationWorkers::none(),
                 VerificationWorkers::none(),
