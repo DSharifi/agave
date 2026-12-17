@@ -35,6 +35,10 @@ pub(crate) fn verify_signatures(
 
     SignatureVerificationResponse {
         num_transactions: transactions.len(),
+        num_signatures: transactions
+            .iter()
+            .map(|transaction| transaction.signatures().len())
+            .sum(),
         verified: transactions.iter().all(is_signed_by_every_signer),
     }
 }

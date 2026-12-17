@@ -34,7 +34,7 @@ use {
     solana_pubkey::Pubkey,
     solana_runtime::bank_forks::BankForks,
     solana_runtime_transaction::runtime_transaction::ReplayTransaction,
-    solana_svm_transaction::svm_message::SVMMessage,
+    solana_svm_transaction::{svm_message::SVMMessage, svm_transaction::SVMStaticTransaction},
     std::{
         collections::VecDeque,
         iter, mem,
@@ -365,20 +365,15 @@ impl BlockVerificationScheduler {
             .blocks_in_progress
             .iter()
             .filter(|state| state.tracking_state == BlockTrackingState::InProgress);
-        let num_transactions_awaiting_signatures: usize = blocks_in_progress
+        let num_signatures_awaiting_verification: usize = blocks_in_progress
             .clone()
-            .map(|state| state.progress_tracker.signature_jobs_pending)
+            .map(|state| state.num_signatures_awaiting_verification)
             .sum();
-        let num_transactions_not_sent_for_execution: usize = blocks_in_progress
-            .map(|state| {
-                state
-                    .transaction_execution_states
-                    .len()
-                    .saturating_sub(state.num_transactions_sent)
-            })
+        let num_signatures_not_sent_for_execution: usize = blocks_in_progress
+            .map(|state| state.num_signatures_not_sent_for_execution)
             .sum();
-        let signature_lag = num_transactions_awaiting_signatures
-            .saturating_sub(num_transactions_not_sent_for_execution);
+        let signature_lag = num_signatures_awaiting_verification
+            .saturating_sub(num_signatures_not_sent_for_execution);
 
         let num_active_signature_workers = self
             .signature_worker_levels
@@ -547,6 +542,18 @@ impl BlockVerificationScheduler {
                  transactions of one entry",
             );
 
+        let num_signatures: usize = entry_view
+            .transactions
+            .iter()
+            .map(|transaction| transaction.signatures().len())
+            .sum();
+        block_verification_state.num_signatures_awaiting_verification = block_verification_state
+            .num_signatures_awaiting_verification
+            .saturating_add(num_signatures);
+        block_verification_state.num_signatures_not_sent_for_execution = block_verification_state
+            .num_signatures_not_sent_for_execution
+            .saturating_add(num_signatures);
+
         let max_signatures_per_request = self.max_signatures_per_verification_request;
         let mut transactions = entry_view.transactions.iter().cloned().peekable();
         let mut requests = iter::from_fn(|| {
@@ -682,6 +689,7 @@ impl BlockVerificationScheduler {
             response:
                 SignatureVerificationResponse {
                     num_transactions,
+                    num_signatures,
                     verified,
                 },
         }: WorkerResponse<SignatureVerificationResponse>,
@@ -691,6 +699,10 @@ impl BlockVerificationScheduler {
         let block_verification_state = self
             .block_verification_state_mut(bank_id)
             .expect("a block is only released once none of its requests are in flight");
+
+        block_verification_state.num_signatures_awaiting_verification = block_verification_state
+            .num_signatures_awaiting_verification
+            .saturating_sub(num_signatures);
 
         let metrics = &mut block_verification_state.metrics;
         metrics.signature_verification_time =
@@ -868,6 +880,10 @@ impl BlockVerificationScheduler {
                     .num_transactions_sent
                     .checked_add(1)
                     .expect("the transactions sent are bounded by the transactions of a block");
+                block_verification_state.num_signatures_not_sent_for_execution =
+                    block_verification_state
+                        .num_signatures_not_sent_for_execution
+                        .saturating_sub(transaction.signatures().len());
 
                 let request = WorkerRequest {
                     bank_id: block_verification_state.bank_id,
@@ -903,6 +919,8 @@ struct BlockVerificationState {
     transaction_execution_states: Vec<TransactionExecutionState>,
     dependency_tracker: DependencyTracker,
     num_transactions_sent: usize,
+    num_signatures_awaiting_verification: usize,
+    num_signatures_not_sent_for_execution: usize,
     metrics: BlockVerificationMetrics,
 }
 
@@ -917,6 +935,8 @@ impl BlockVerificationState {
             transaction_execution_states: Vec::new(),
             dependency_tracker: DependencyTracker::default(),
             num_transactions_sent: 0,
+            num_signatures_awaiting_verification: 0,
+            num_signatures_not_sent_for_execution: 0,
             metrics: BlockVerificationMetrics::new(),
         }
     }
@@ -1028,7 +1048,6 @@ mod tests {
         solana_runtime::bank::Bank,
         solana_signer::Signer,
         solana_svm_timings::ExecuteTimings,
-        solana_svm_transaction::svm_transaction::SVMStaticTransaction,
         solana_system_transaction as system_transaction,
         solana_transaction::{Transaction, TransactionVerificationMode},
         std::{iter, num::NonZeroUsize},
@@ -1178,6 +1197,12 @@ mod tests {
                     elapsed: Duration::ZERO,
                     response: SignatureVerificationResponse {
                         num_transactions: request.request.transactions.len(),
+                        num_signatures: request
+                            .request
+                            .transactions
+                            .iter()
+                            .map(|transaction| transaction.signatures().len())
+                            .sum(),
                         verified,
                     },
                 });
@@ -1948,7 +1973,8 @@ mod tests {
     }
 
     #[test]
-    fn signature_lag_counts_the_transactions_sent_for_execution_before_their_signatures_verified() {
+    fn signature_lag_counts_the_signatures_of_transactions_sent_for_execution_before_verification()
+    {
         let mut scheduler = ManuallyDrivenScheduler::new();
         let transactions = [&[A], &[B]]
             .map(|writes| transaction_with_accounts(&TransactionAccounts { writes, reads: &[] }))
