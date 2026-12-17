@@ -1988,7 +1988,7 @@ fn failed_block_keeps_the_statuses_of_its_committed_transactions() {
 
 #[test]
 fn statuses_of_a_verified_block_are_in_the_status_cache() {
-    const NUM_TRANSFERS: usize = 24;
+    const NUM_TRANSFERS: usize = 300;
     const NUM_TRANSFERS_PER_ENTRY: usize = 5;
 
     let shutdown_flag = Arc::new(AtomicBool::new(false));

@@ -79,6 +79,12 @@ impl DependencyTracker {
         }
     }
 
+    pub(super) fn has_successors(&self, transaction_index: usize) -> bool {
+        self.transactions
+            .get(transaction_index)
+            .is_some_and(|transaction| !transaction.successors.is_empty())
+    }
+
     pub(super) fn pop_ready(&mut self) -> Option<usize> {
         self.ready_transactions
             .pop()

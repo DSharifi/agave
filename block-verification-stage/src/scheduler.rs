@@ -64,6 +64,9 @@ const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 const ALPENGLOW_HASHES_PER_ENTRY: u64 = 1;
 
+const MIN_STATUS_UPDATES_TO_APPLY: usize = 64;
+const MIN_STATUS_UPDATES_TO_APPLY_BEFORE_SUCCESSORS: usize = 4 * MIN_STATUS_UPDATES_TO_APPLY;
+
 #[derive(thiserror::Error, Debug)]
 pub enum SchedulerExitReason {
     #[error("the block verification response receiver was dropped")]
@@ -961,6 +964,9 @@ impl BlockVerificationScheduler {
         block_verification_state
             .dependency_tracker
             .complete(transaction_index);
+        if block_verification_state.status_updates_carrier == Some(transaction_index) {
+            block_verification_state.status_updates_carrier = None;
+        }
         if let Some(status_update) = status_update {
             let status_lookup = block_verification_state
                 .status_lookups
@@ -1047,6 +1053,23 @@ impl BlockVerificationScheduler {
                     .deferred_status_updates
                     .is_processed(&status_lookup);
 
+                let min_status_updates_to_apply =
+                    if dependency_tracker.has_successors(transaction_index) {
+                        MIN_STATUS_UPDATES_TO_APPLY_BEFORE_SUCCESSORS
+                    } else {
+                        MIN_STATUS_UPDATES_TO_APPLY
+                    };
+                let deferred_status_updates = &mut block_verification_state.deferred_status_updates;
+                let carries_status_updates =
+                    block_verification_state.status_updates_carrier.is_none()
+                        && deferred_status_updates.num_pending() >= min_status_updates_to_apply;
+                let status_updates_to_apply = if carries_status_updates {
+                    block_verification_state.status_updates_carrier = Some(transaction_index);
+                    deferred_status_updates.take_pending()
+                } else {
+                    Vec::new()
+                };
+
                 let progress_tracker = &mut block_verification_state.progress_tracker;
                 progress_tracker.transaction_execution_jobs_pending = progress_tracker
                     .transaction_execution_jobs_pending
@@ -1069,6 +1092,7 @@ impl BlockVerificationScheduler {
                         worker_index,
                         transaction,
                         already_processed,
+                        status_updates_to_apply,
                     },
                 };
                 self.transaction_execution_queues
@@ -1111,6 +1135,7 @@ struct BlockVerificationState {
     dependency_tracker: DependencyTracker,
     status_lookups: Vec<TransactionStatusLookup>,
     deferred_status_updates: DeferredStatusUpdates,
+    status_updates_carrier: Option<usize>,
     num_transactions_sent: usize,
     num_signatures_awaiting_verification: usize,
     num_signatures_not_sent_for_execution: usize,
@@ -1129,6 +1154,7 @@ impl BlockVerificationState {
             dependency_tracker: DependencyTracker::default(),
             status_lookups: Vec::new(),
             deferred_status_updates: DeferredStatusUpdates::default(),
+            status_updates_carrier: None,
             num_transactions_sent: 0,
             num_signatures_awaiting_verification: 0,
             num_signatures_not_sent_for_execution: 0,

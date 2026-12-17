@@ -77,6 +77,7 @@ pub(crate) struct TransactionExecutionRequest {
     pub(crate) worker_index: usize,
     pub(crate) transaction: Box<ReplayTransaction>,
     pub(crate) already_processed: bool,
+    pub(crate) status_updates_to_apply: Vec<TransactionStatusUpdate>,
 }
 
 #[derive(Debug)]

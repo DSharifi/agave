@@ -6,9 +6,8 @@ use {
         utils::find_bank,
     },
     solana_accounts_db::bank_id::BankId,
-    solana_clock::Slot,
     solana_runtime::{
-        bank::TransactionStatusUpdate,
+        bank::{Bank, TransactionStatusUpdate},
         bank_forks::BankForks,
         prioritization_fee_cache::PrioritizationFeeCache,
         transaction_execution::{
@@ -33,7 +32,7 @@ pub struct TransactionExecutionContext {
 
 /// Executes and commits the transaction in the bank of the block, and adds its cost to the cost of
 /// the block. The status cache update of the transaction, if committed, is returned instead of
-/// applied.
+/// applied. The status cache updates of earlier transactions given with it are applied.
 pub(crate) fn execute_transaction(
     bank_forks: &RwLock<BankForks>,
     context: &TransactionExecutionContext,
@@ -44,19 +43,31 @@ pub(crate) fn execute_transaction(
         worker_index,
         transaction,
         already_processed,
+        status_updates_to_apply,
     }: TransactionExecutionRequest,
 ) -> TransactionExecutionResponse {
     let mut execute_timings = ExecuteTimings::default();
+    // A bank that is not in bank forks was removed, and its statuses cleared.
+    let Some(bank) = find_bank(bank_forks, slot, bank_id) else {
+        return TransactionExecutionResponse {
+            transaction_index,
+            worker_index,
+            result: Err(TransactionExecutionError::BankNotFound),
+            execute_timings,
+            status_update: None,
+        };
+    };
     let (result, status_update) = execute(
-        bank_forks,
+        &bank,
         context,
-        bank_id,
-        slot,
         transaction_index,
         &transaction,
         already_processed,
         &mut execute_timings,
     );
+    if !status_updates_to_apply.is_empty() {
+        let _applied = bank.apply_transaction_status_updates(&status_updates_to_apply);
+    }
     TransactionExecutionResponse {
         transaction_index,
         worker_index,
@@ -67,10 +78,8 @@ pub(crate) fn execute_transaction(
 }
 
 fn execute(
-    bank_forks: &RwLock<BankForks>,
+    bank: &Arc<Bank>,
     context: &TransactionExecutionContext,
-    bank_id: BankId,
-    slot: Slot,
     transaction_index: usize,
     transaction: &ReplayTransaction,
     already_processed: bool,
@@ -79,22 +88,18 @@ fn execute(
     Result<(), TransactionExecutionError>,
     Option<TransactionStatusUpdate>,
 ) {
-    let Some(bank) = find_bank(bank_forks, slot, bank_id) else {
-        return (Err(TransactionExecutionError::BankNotFound), None);
-    };
-
     let batch = TransactionBatchWithIndexes {
         batch: bank.prepare_unlocked_batch_from_single_tx(transaction),
         transaction_indexes: vec![transaction_index],
     };
     let (costs, mut status_updates) = execute_batch_with_deferred_status_updates(
         &batch,
-        &bank,
+        bank,
         context.transaction_status_sender.as_ref(),
         None,
         ReplayVoteSendType::Executed {
-            replay_bank_id: bank_id,
-            replay_slot: slot,
+            replay_bank_id: bank.bank_id(),
+            replay_slot: bank.slot(),
         },
         execute_timings,
         context.log_messages_bytes_limit,
