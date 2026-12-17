@@ -2,7 +2,7 @@ use {
     crate::helpers::{
         BOGUS_HASH, NUM_HASHES_PER_ENTRY, PARENT_BANK_LAST_ENTRY_HASH, PAYER_LAMPORTS,
         RECV_TIMEOUT, SLOT, TEST_SCHEDULER_CONFIG, TestBank, recv_outcome, sign, submit_entries,
-        transfer,
+        transfer, verify_block,
     },
     block_verification_stage::{
         SchedulerConfig, TransactionExecutionContext,
@@ -30,9 +30,11 @@ use {
         entry_views_for_tests, next_entry, next_entry_mut, next_versioned_entry,
     },
     solana_keypair::{Keypair, Signature},
+    solana_leader_schedule::SlotLeader,
     solana_message::{AccountMeta, AddressLookupTableAccount, VersionedMessage, v0, v1},
     solana_pubkey::Pubkey,
     solana_runtime::{
+        bank::Bank,
         prioritization_fee_cache::PrioritizationFeeCache,
         transaction_execution::{TransactionStatusMessage, TransactionStatusSender},
     },
@@ -1761,6 +1763,270 @@ fn block_failing_a_footer_check_gets_its_outcome_once_every_footer_check_ran() {
         }
     );
     assert_eq!(ran_receiver.try_recv(), Ok(()));
+
+    shutdown_flag.store(true, Ordering::Relaxed);
+    assert_matches!(stage.join(), Ok(()));
+}
+
+enum Placement {
+    SameEntry,
+    LaterEntry,
+}
+
+// The copies of the transaction have the same payer, so the second one executes after the first
+// one is committed.
+#[test_case(Placement::SameEntry; "same_entry")]
+#[test_case(Placement::LaterEntry; "later_entry")]
+fn block_with_a_transaction_twice_fails_with_already_processed(placement: Placement) {
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let test_bank = TestBank::new();
+    let stage = run_scheduler(
+        TEST_SCHEDULER_CONFIG,
+        shutdown_flag.clone(),
+        test_bank.bank_forks(),
+        TransactionExecutionContext::default(),
+    );
+
+    let transaction = test_bank.transfer(&Keypair::new(), 1);
+    let others: Vec<_> = (0..4)
+        .map(|_| test_bank.transfer(&Keypair::new(), 1))
+        .collect();
+    let mut hash = PARENT_BANK_LAST_ENTRY_HASH;
+    let entries = match placement {
+        Placement::SameEntry => {
+            let transactions = iter::once(transaction.clone())
+                .chain(others.iter().cloned())
+                .chain(iter::once(transaction.clone()))
+                .collect();
+            vec![next_entry_mut(
+                &mut hash,
+                NUM_HASHES_PER_ENTRY,
+                transactions,
+            )]
+        }
+        Placement::LaterEntry => vec![
+            next_entry_mut(&mut hash, NUM_HASHES_PER_ENTRY, vec![transaction.clone()]),
+            next_entry_mut(&mut hash, NUM_HASHES_PER_ENTRY, others.clone()),
+            next_entry_mut(&mut hash, NUM_HASHES_PER_ENTRY, vec![transaction.clone()]),
+        ],
+    };
+
+    assert_eq!(
+        verify_block(&stage, BANK_ID, SLOT, PARENT_BANK_LAST_ENTRY_HASH, entries),
+        BlockVerificationOutcome::VerificationFailed(
+            VerificationFailureReason::TransactionExecutionFailed(
+                TransactionError::AlreadyProcessed
+            )
+        )
+    );
+    let bank = test_bank.bank();
+    for committed in iter::once(&transaction).chain(&others) {
+        assert_eq!(
+            bank.get_signature_status_slot(&committed.signatures[0]),
+            Some((SLOT, Ok(())))
+        );
+    }
+
+    shutdown_flag.store(true, Ordering::Relaxed);
+    assert_matches!(stage.join(), Ok(()));
+}
+
+#[test]
+fn block_with_a_failed_but_committed_transaction_twice_fails_with_already_processed() {
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let test_bank = TestBank::new();
+    let stage = run_scheduler(
+        TEST_SCHEDULER_CONFIG,
+        shutdown_flag.clone(),
+        test_bank.bank_forks(),
+        TransactionExecutionContext::default(),
+    );
+
+    let transaction = system_transaction::transfer(
+        test_bank.payer(),
+        &Keypair::new().pubkey(),
+        PAYER_LAMPORTS.checked_add(1).unwrap(),
+        test_bank.recent_blockhash(),
+    );
+    let mut hash = PARENT_BANK_LAST_ENTRY_HASH;
+    let entries = vec![
+        next_entry_mut(&mut hash, NUM_HASHES_PER_ENTRY, vec![transaction.clone()]),
+        next_entry_mut(&mut hash, NUM_HASHES_PER_ENTRY, vec![transaction.clone()]),
+    ];
+
+    assert_eq!(
+        verify_block(&stage, BANK_ID, SLOT, PARENT_BANK_LAST_ENTRY_HASH, entries),
+        BlockVerificationOutcome::VerificationFailed(
+            VerificationFailureReason::TransactionExecutionFailed(
+                TransactionError::AlreadyProcessed
+            )
+        )
+    );
+    assert_matches!(
+        test_bank
+            .bank()
+            .get_signature_status_slot(&transaction.signatures[0]),
+        Some((SLOT, Err(TransactionError::InstructionError(0, _))))
+    );
+
+    shutdown_flag.store(true, Ordering::Relaxed);
+    assert_matches!(stage.join(), Ok(()));
+}
+
+#[test]
+fn block_with_a_transaction_of_its_parent_block_fails_with_already_processed() {
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let test_bank = TestBank::new();
+    let stage = run_scheduler(
+        TEST_SCHEDULER_CONFIG,
+        shutdown_flag.clone(),
+        test_bank.bank_forks(),
+        TransactionExecutionContext::default(),
+    );
+
+    let transaction = test_bank.transfer(&Keypair::new(), 1);
+    let parent_transactions = iter::once(transaction.clone())
+        .chain((0..3).map(|_| test_bank.transfer(&Keypair::new(), 1)))
+        .collect();
+    let mut hash = PARENT_BANK_LAST_ENTRY_HASH;
+    let parent_entries = vec![next_entry_mut(
+        &mut hash,
+        NUM_HASHES_PER_ENTRY,
+        parent_transactions,
+    )];
+    assert_eq!(
+        verify_block(
+            &stage,
+            BANK_ID,
+            SLOT,
+            PARENT_BANK_LAST_ENTRY_HASH,
+            parent_entries
+        ),
+        BlockVerificationOutcome::Verified
+    );
+
+    let child_slot = SLOT.checked_add(1).unwrap();
+    let child_bank = Bank::new_from_parent_with_bank_forks(
+        &test_bank.bank_forks(),
+        test_bank.bank(),
+        SlotLeader::default(),
+        child_slot,
+    );
+    let parent_bank_last_entry_hash = hash;
+    let other = test_bank.transfer(&Keypair::new(), 1);
+    let child_entries = vec![next_entry_mut(
+        &mut hash,
+        NUM_HASHES_PER_ENTRY,
+        vec![other.clone(), transaction],
+    )];
+
+    assert_eq!(
+        verify_block(
+            &stage,
+            child_bank.bank_id(),
+            child_slot,
+            parent_bank_last_entry_hash,
+            child_entries
+        ),
+        BlockVerificationOutcome::VerificationFailed(
+            VerificationFailureReason::TransactionExecutionFailed(
+                TransactionError::AlreadyProcessed
+            )
+        )
+    );
+    assert_eq!(
+        child_bank.get_signature_status_slot(&other.signatures[0]),
+        Some((child_slot, Ok(())))
+    );
+
+    shutdown_flag.store(true, Ordering::Relaxed);
+    assert_matches!(stage.join(), Ok(()));
+}
+
+#[test]
+fn failed_block_keeps_the_statuses_of_its_committed_transactions() {
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let test_bank = TestBank::new();
+    let stage = run_scheduler(
+        TEST_SCHEDULER_CONFIG,
+        shutdown_flag.clone(),
+        test_bank.bank_forks(),
+        TransactionExecutionContext::default(),
+    );
+
+    let committed: Vec<_> = (0..3)
+        .map(|_| test_bank.transfer(&Keypair::new(), 1))
+        .collect();
+    // From the same payer, so it executes after the committed transfers.
+    let failing = transfer(test_bank.payer(), &Keypair::new(), 1, BOGUS_HASH);
+    let mut hash = PARENT_BANK_LAST_ENTRY_HASH;
+    let entries = vec![
+        next_entry_mut(&mut hash, NUM_HASHES_PER_ENTRY, committed.clone()),
+        next_entry_mut(&mut hash, NUM_HASHES_PER_ENTRY, vec![failing.clone()]),
+    ];
+
+    assert_eq!(
+        verify_block(&stage, BANK_ID, SLOT, PARENT_BANK_LAST_ENTRY_HASH, entries),
+        BlockVerificationOutcome::VerificationFailed(
+            VerificationFailureReason::TransactionExecutionFailed(
+                TransactionError::BlockhashNotFound
+            )
+        )
+    );
+    let bank = test_bank.bank();
+    for transaction in &committed {
+        assert_eq!(
+            bank.get_signature_status_slot(&transaction.signatures[0]),
+            Some((SLOT, Ok(())))
+        );
+    }
+    assert_eq!(bank.get_signature_status(&failing.signatures[0]), None);
+
+    shutdown_flag.store(true, Ordering::Relaxed);
+    assert_matches!(stage.join(), Ok(()));
+}
+
+#[test]
+fn statuses_of_a_verified_block_are_in_the_status_cache() {
+    const NUM_TRANSFERS: usize = 24;
+    const NUM_TRANSFERS_PER_ENTRY: usize = 5;
+
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let test_bank = TestBank::new();
+    let stage = run_scheduler(
+        TEST_SCHEDULER_CONFIG,
+        shutdown_flag.clone(),
+        test_bank.bank_forks(),
+        TransactionExecutionContext::default(),
+    );
+
+    let transactions: Vec<_> = (0..NUM_TRANSFERS)
+        .map(|_| test_bank.transfer(&Keypair::new(), 1))
+        .collect();
+    let mut hash = PARENT_BANK_LAST_ENTRY_HASH;
+    let entries = transactions
+        .chunks(NUM_TRANSFERS_PER_ENTRY)
+        .map(|transactions| next_entry_mut(&mut hash, NUM_HASHES_PER_ENTRY, transactions.to_vec()))
+        .collect();
+
+    assert_eq!(
+        verify_block(&stage, BANK_ID, SLOT, PARENT_BANK_LAST_ENTRY_HASH, entries),
+        BlockVerificationOutcome::Verified
+    );
+    let bank = test_bank.bank();
+    for transaction in &transactions {
+        assert_eq!(
+            bank.get_transaction_status_and_slot_from_status_cache(
+                &transaction.message.hash(),
+                &transaction.message.recent_blockhash
+            ),
+            Some((SLOT, true))
+        );
+        assert_eq!(
+            bank.get_signature_status_slot(&transaction.signatures[0]),
+            Some((SLOT, Ok(())))
+        );
+    }
 
     shutdown_flag.store(true, Ordering::Relaxed);
     assert_matches!(stage.join(), Ok(()));

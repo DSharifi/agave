@@ -1,14 +1,14 @@
 use {
     block_verification_stage::{
         BlockVerificationStage, SchedulerConfig,
-        messages::BlockVerificationToReplayMessage,
-        stage::{BlockVerificationSession, Started},
+        messages::{BlockVerificationOutcome, BlockVerificationToReplayMessage},
+        stage::{AllEntriesSubmitted, BlockVerificationSession, Started},
     },
     bytes::Bytes,
     solana_account::AccountSharedData,
     solana_accounts_db::bank_id::BankId,
     solana_clock::Slot,
-    solana_entry::entry::{EntryView, entry_views_for_tests, next_entry_mut},
+    solana_entry::entry::{Entry, EntryView, entry_views_for_tests, next_entry_mut},
     solana_hash::Hash,
     solana_keypair::Keypair,
     solana_leader_schedule::SlotLeader,
@@ -180,4 +180,27 @@ pub fn recv_outcome(stage: &BlockVerificationStage) -> BlockVerificationToReplay
         .scheduler_message_receiver()
         .recv_timeout(RECV_TIMEOUT)
         .unwrap()
+}
+
+pub fn verify_block(
+    stage: &BlockVerificationStage,
+    bank_id: BankId,
+    slot: Slot,
+    parent_bank_last_entry_hash: Hash,
+    entries: Vec<Entry>,
+) -> BlockVerificationOutcome {
+    let session: BlockVerificationSession<Started> = stage
+        .begin_block(bank_id, slot, parent_bank_last_entry_hash)
+        .unwrap();
+    submit_entries(&session, entry_views_for_tests(entries));
+    let _session: BlockVerificationSession<AllEntriesSubmitted> =
+        session.notify_all_entries_submitted().unwrap();
+
+    let BlockVerificationToReplayMessage {
+        slot: outcome_slot,
+        bank_id: outcome_bank_id,
+        verification_status,
+    } = recv_outcome(stage);
+    assert_eq!((outcome_bank_id, outcome_slot), (bank_id, slot));
+    verification_status
 }
