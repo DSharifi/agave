@@ -1696,7 +1696,7 @@ pub mod reject_unregistered_static_syscalls {
 }
 
 pub mod tx_v1_8k_size_limit_enabled {
-    solana_pubkey::declare_id!("8KTXNkRZFexjDHadwxurDbhuchNWptwkzPxVTgVDCMy9");
+    solana_pubkey::declare_id!("TxV18KiBSizeLimit11111111111111111111111111");
 }
 
 pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::new(|| {
