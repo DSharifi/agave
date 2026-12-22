@@ -18,6 +18,10 @@ use {
         certificate::Certificate, consensus_message::BlockId, migration::MigrationStatus,
     },
     agave_worker_pool::{WorkerPool, WorkerPoolConfig},
+    block_verification_stage::{
+        messages::{BlockVerificationOutcome, VerificationFailureReason},
+        stage::SchedulerShutdownError,
+    },
     bytes::Bytes,
     chrono_humanize::{Accuracy, HumanTime, Tense},
     crossbeam_channel::{Receiver, Sender},
@@ -49,7 +53,7 @@ use {
         bank_forks::BankForks,
         block_component_processor::{
             BlockComponentProcessorError,
-            footer::{UnverifiedBlockFooter, VerifiedFooterCertificates},
+            footer::{FooterBankUpdate, UnverifiedBlockFooter, VerifiedFooterCertificates},
         },
         commitment::VOTE_THRESHOLD_SIZE,
         installed_scheduler_pool::BankWithScheduler,
@@ -319,6 +323,44 @@ pub enum BlockstoreProcessorError {
 
     #[error("failed to purge transaction history for slot {0}: {1}")]
     FailedToPurgeTransactionHistory(Slot, #[source] BlockstoreError),
+
+    #[error("block verification stage shut down")]
+    BlockVerificationStageShutdown,
+
+    #[error("block verification was aborted")]
+    BlockVerificationAborted,
+
+    #[error("bank was not in bank forks while its block was being verified")]
+    BankNotFoundDuringVerification,
+}
+
+impl From<SchedulerShutdownError> for BlockstoreProcessorError {
+    fn from(_: SchedulerShutdownError) -> Self {
+        Self::BlockVerificationStageShutdown
+    }
+}
+
+impl From<VerificationFailureReason> for BlockstoreProcessorError {
+    fn from(failure_reason: VerificationFailureReason) -> Self {
+        match failure_reason {
+            VerificationFailureReason::InvalidEntryHash => {
+                Self::InvalidBlock(BlockError::InvalidEntryHash)
+            }
+            VerificationFailureReason::EntryWithInvalidNumberOfHashes => {
+                Self::InvalidBlock(BlockError::InvalidTickHashCount)
+            }
+            VerificationFailureReason::InvalidSignature => {
+                Self::InvalidTransaction(TransactionError::SignatureFailure)
+            }
+            VerificationFailureReason::InvalidTransaction(error)
+            | VerificationFailureReason::TransactionExecutionFailed(error) => {
+                Self::InvalidTransaction(error)
+            }
+            VerificationFailureReason::InvalidFooterCertificate(error) => {
+                Self::BlockComponentProcessor(error.into())
+            }
+        }
+    }
 }
 
 impl From<BlockComponentProcessorError> for BlockstoreProcessorError {
@@ -958,6 +1000,8 @@ pub struct ConfirmationProgress {
     pub num_entries: usize,
     pub num_txs: usize,
     async_verification: Option<AsyncVerificationProgress>,
+    footer_bank_update: Option<FooterBankUpdate>,
+    final_tick_hash: Option<Hash>,
 }
 
 impl ConfirmationProgress {
@@ -1602,6 +1646,40 @@ pub fn confirm_slot(
         }
     }
 
+    Ok(())
+}
+
+pub fn complete_slot(
+    bank: &BankWithScheduler,
+    progress: &mut ConfirmationProgress,
+    outcome: BlockVerificationOutcome,
+    my_pubkey: &Pubkey,
+    finalization_cert_sender: Option<&Sender<SmallVec<[Certificate; 2]>>>,
+) -> result::Result<(), BlockstoreProcessorError> {
+    let footer_certificates = match outcome {
+        BlockVerificationOutcome::Verified(footer_certificates) => footer_certificates,
+        BlockVerificationOutcome::VerificationFailed(failure_reason) => {
+            return Err(failure_reason.into());
+        }
+        BlockVerificationOutcome::Aborted => {
+            return Err(BlockstoreProcessorError::BlockVerificationAborted);
+        }
+        BlockVerificationOutcome::BankNotFound => {
+            return Err(BlockstoreProcessorError::BankNotFoundDuringVerification);
+        }
+    };
+
+    if let Some(footer_bank_update) = progress.footer_bank_update.take() {
+        footer_bank_update.apply(
+            bank,
+            footer_certificates,
+            my_pubkey,
+            finalization_cert_sender,
+        )?;
+    }
+    if let Some(final_tick_hash) = progress.final_tick_hash.take() {
+        bank.register_tick(&final_tick_hash);
+    }
     Ok(())
 }
 
@@ -2614,6 +2692,7 @@ pub mod tests {
     use {
         super::*,
         crate::{
+            block_verification_sessions::BlockVerificationSessions,
             blockstore_options::{AccessType, BlockstoreOptions},
             genesis_utils::{
                 GenesisConfigInfo, bootstrap_validator_stake_lamports, create_genesis_config,
@@ -2741,6 +2820,17 @@ pub mod tests {
             migration_status.wait_for_migration_or_exit(&AtomicBool::new(false)),
             Some(genesis_block)
         );
+    }
+
+    fn new_block_verification_sessions_for_tests(
+        bank_forks: &Arc<RwLock<BankForks>>,
+    ) -> BlockVerificationSessions {
+        BlockVerificationSessions::new(block_verification_stage::run_scheduler(
+            block_verification_stage::SchedulerConfig::default(),
+            Arc::default(),
+            bank_forks.clone(),
+            block_verification_stage::TransactionExecutionContext::default(),
+        ))
     }
 
     fn test_process_blockstore(
@@ -5375,6 +5465,47 @@ pub mod tests {
 
         assert_matches!(
             confirm_slot_entries_for_tests(&bank, vec![entry], false, genesis_hash),
+            Err(BlockstoreProcessorError::InvalidTransaction(
+                TransactionError::SignatureFailure
+            ))
+        );
+    }
+
+    #[test]
+    fn test_complete_slot_fails_block_with_invalid_signature() {
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(100 * LAMPORTS_PER_SOL);
+        let genesis_hash = genesis_config.hash();
+        let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        let bank = BankWithScheduler::new_without_scheduler(bank);
+        let mut block_verification_sessions =
+            new_block_verification_sessions_for_tests(&bank_forks);
+
+        let mut tx =
+            system_transaction::transfer(&mint_keypair, &Pubkey::new_unique(), 1, genesis_hash);
+        tx.signatures[0] = solana_signature::Signature::default();
+        let session = block_verification_sessions
+            .get_or_begin_session(bank.bank_id(), bank.slot(), genesis_hash)
+            .unwrap()
+            .unwrap();
+        for entry in entry_views_for_tests(vec![Entry::new(&genesis_hash, 1, vec![tx])]) {
+            session.submit_entry(entry).unwrap();
+        }
+        let outcome = block_verification_sessions
+            .wait_for_outcome(bank.bank_id())
+            .unwrap();
+
+        assert_matches!(
+            complete_slot(
+                &bank,
+                &mut ConfirmationProgress::new(genesis_hash),
+                outcome,
+                &Pubkey::new_unique(),
+                None,
+            ),
             Err(BlockstoreProcessorError::InvalidTransaction(
                 TransactionError::SignatureFailure
             ))
