@@ -2704,12 +2704,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "downcast"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1435fa1053d8b2fbbe9be7e97eca7f33d37b28409959813daefc1446a14247f1"
-
-[[package]]
 name = "eager"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3106,12 +3100,6 @@ checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
 dependencies = [
  "percent-encoding 2.3.2",
 ]
-
-[[package]]
-name = "fragile"
-version = "2.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c2141d6d6c8512188a7891b4b01590a45f6dac67afb4f255c4124dbb86d4eaa"
 
 [[package]]
 name = "funty"
@@ -4751,32 +4739,6 @@ dependencies = [
  "libc",
  "wasi 0.11.0+wasi-snapshot-preview1",
  "windows-sys 0.61.0",
-]
-
-[[package]]
-name = "mockall"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a6ceddfe3ce334925e96bf420fdb2dcee5bed6c632a168ece622676dadeaf8a"
-dependencies = [
- "cfg-if 1.0.5",
- "downcast",
- "fragile",
- "mockall_derive",
- "predicates",
- "predicates-tree",
-]
-
-[[package]]
-name = "mockall_derive"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9cfe16fbe8a314aeec0b861ac24e60b1e123e97634bab045475b9d6a18416fd8"
-dependencies = [
- "cfg-if 1.0.5",
- "proc-macro2",
- "quote",
- "syn 2.0.117",
 ]
 
 [[package]]
@@ -8148,8 +8110,6 @@ dependencies = [
  "solana-transaction-error",
  "solana-transaction-status",
  "solana-turbine",
- "solana-unified-scheduler-logic",
- "solana-unified-scheduler-pool",
  "solana-validator-exit",
  "solana-version",
  "solana-vote",
@@ -9091,7 +9051,6 @@ dependencies = [
  "lazy-lru",
  "log",
  "lru 0.19.0",
- "mockall",
  "num_enum",
  "parking_lot 0.12.5",
  "proptest",
@@ -9136,7 +9095,6 @@ dependencies = [
  "solana-program-runtime",
  "solana-pubkey 4.4.0",
  "solana-runtime",
- "solana-runtime-transaction",
  "solana-sha256-hasher",
  "solana-shred-version",
  "solana-signature",
@@ -9146,7 +9104,6 @@ dependencies = [
  "solana-storage-proto",
  "solana-streamer",
  "solana-svm",
- "solana-svm-timings",
  "solana-svm-transaction",
  "solana-system-interface",
  "solana-system-transaction",
@@ -9155,7 +9112,6 @@ dependencies = [
  "solana-transaction-context",
  "solana-transaction-error",
  "solana-transaction-status",
- "solana-unified-scheduler-pool",
  "solana-vote",
  "solana-vote-program",
  "spl-generic-token",
@@ -10065,7 +10021,6 @@ dependencies = [
  "solana-transaction-context",
  "solana-transaction-error",
  "solana-transaction-status",
- "solana-unified-scheduler-pool",
  "solana-validator-exit",
  "solana-version",
  "solana-vote",
@@ -10271,7 +10226,6 @@ dependencies = [
  "libc",
  "libsecp256k1",
  "log",
- "mockall",
  "num-derive 0.5.1",
  "num-traits",
  "proptest",
@@ -10365,7 +10319,6 @@ dependencies = [
  "solana-transaction-error",
  "solana-transaction-status",
  "solana-transaction-status-client-types",
- "solana-unified-scheduler-logic",
  "solana-version",
  "solana-vote",
  "solana-vote-interface",
@@ -11596,60 +11549,6 @@ dependencies = [
  "solana-packet",
  "solana-streamer",
  "solana-transaction-error",
-]
-
-[[package]]
-name = "solana-unified-scheduler-logic"
-version = "5.0.0-alpha.0"
-dependencies = [
- "agave-transaction-view",
- "bytes",
- "solana-clock",
- "solana-hash",
- "solana-instruction 4.0.0",
- "solana-message",
- "solana-pubkey 4.4.0",
- "solana-runtime-transaction",
- "solana-signature",
- "solana-svm-transaction",
- "solana-transaction",
- "static_assertions",
- "test-case",
- "wincode",
-]
-
-[[package]]
-name = "solana-unified-scheduler-pool"
-version = "5.0.0-alpha.0"
-dependencies = [
- "agave-jemalloc",
- "agave-logger",
- "agave-wake-channel",
- "crossbeam-channel",
- "crossbeam-queue",
- "crossbeam-utils",
- "dashmap",
- "derive_more 2.1.1",
- "log",
- "scopeguard",
- "solana-clock",
- "solana-cost-model",
- "solana-entry",
- "solana-hash",
- "solana-keypair",
- "solana-metrics",
- "solana-pubkey 4.4.0",
- "solana-runtime",
- "solana-runtime-transaction",
- "solana-svm",
- "solana-svm-timings",
- "solana-system-transaction",
- "solana-transaction-error",
- "solana-unified-scheduler-logic",
- "solana-unified-scheduler-pool",
- "static_assertions",
- "test-case",
- "tikv-jemallocator",
 ]
 
 [[package]]

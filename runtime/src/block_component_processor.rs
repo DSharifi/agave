@@ -7,7 +7,6 @@ use {
                 CalcVoteRewardUpdateVoteStatesError, calc_vote_rewards_update_vote_states,
             },
         },
-        installed_scheduler_pool::BankWithScheduler,
         leader_schedule_utils::leader_slot_index,
         validated_block_finalization::BlockFinalizationCertError,
         validated_reward_certificate::{Error as ValidatedRewardCertError, ValidatedRewardCert},
@@ -403,7 +402,7 @@ impl BlockComponentProcessor {
     /// - Once the migration is complete all markers are allowed
     pub fn on_marker(
         &mut self,
-        bank: &BankWithScheduler,
+        bank: &Arc<Bank>,
         parent_bank: Arc<Bank>,
         shred_version: u16,
         marker: VersionedBlockMarker,
@@ -430,7 +429,7 @@ impl BlockComponentProcessor {
                 if markers_fully_enabled || in_migration =>
             {
                 self.on_genesis_cert_block_marker(
-                    bank.clone_without_scheduler(),
+                    bank.clone(),
                     shred_version,
                     genesis_cert_block_marker.into_inner(),
                     migration_status,
@@ -1235,7 +1234,6 @@ mod tests {
             move |marker: VersionedBlockMarker, allow_initial_update_parent: bool| -> Step {
                 let (bank, parent) = (bank.clone(), parent.clone());
                 Box::new(move |processor, migration_status| {
-                    let bank = BankWithScheduler::new_without_scheduler(bank);
                     processor.on_marker(
                         &bank,
                         parent,
@@ -1288,7 +1286,6 @@ mod tests {
             move |allow_initial_update_parent: bool| -> Step {
                 let (bank, parent) = (bank.clone(), parent.clone());
                 Box::new(move |processor, migration_status| {
-                    let bank = BankWithScheduler::new_without_scheduler(bank);
                     processor.on_marker(
                         &bank,
                         parent,

@@ -45,7 +45,6 @@ use {
             footer::{FooterBankUpdate, UnverifiedBlockFooter},
         },
         commitment::VOTE_THRESHOLD_SIZE,
-        installed_scheduler_pool::BankWithScheduler,
         leader_schedule_utils::leader_slot_index,
         runtime_config::RuntimeConfig,
         snapshot_controller::SnapshotController,
@@ -69,23 +68,7 @@ use {
     thiserror::Error,
 };
 #[cfg(feature = "dev-context-only-utils")]
-use {
-    agave_transaction_view::transaction_view::UnsanitizedTransactionView,
-    qualifier_attr::qualifiers,
-    rayon::ThreadPool,
-    solana_accounts_db::account_locks::{TransactionAccountLockLimits, validate_account_locks},
-    solana_entry::entry::EntryType,
-    solana_runtime_transaction::runtime_transaction::ReplayTransaction,
-    solana_svm_transaction::svm_message::SVMMessage,
-    solana_transaction::TransactionVerificationMode,
-    solana_transaction_error::TransactionResult as Result,
-    std::sync::OnceLock,
-};
-#[cfg(feature = "dev-context-only-utils")]
-struct ReplayEntry {
-    entry: EntryType<ReplayTransaction>,
-    starting_index: usize,
-}
+use {qualifier_attr::qualifiers, std::sync::atomic::Ordering};
 
 /// Result of checking a child slot's chained block ID against its parent.
 pub enum ChainedBlockIdCheck {
@@ -100,156 +83,51 @@ pub enum ChainedBlockIdCheck {
 }
 
 #[cfg(feature = "dev-context-only-utils")]
-fn transaction_hash_verify_thread_pool() -> &'static ThreadPool {
-    const TX_HASH_VERIFY_THREAD_POOL_SIZE: usize = 4;
-    static TX_HASH_VERIFY_THREAD_POOL: OnceLock<ThreadPool> = OnceLock::new();
-    TX_HASH_VERIFY_THREAD_POOL.get_or_init(|| {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(TX_HASH_VERIFY_THREAD_POOL_SIZE)
-            .thread_name(|i| format!("solReplayHash{i:02}"))
-            .build()
-            .expect("new transaction hash verify rayon threadpool")
-    })
-}
-
-/// Process an ordered list of entries and wait for their completed execution.
-/// 1. For each entry in order, up to a block-boundary `Tick`:
-///    - `Transactions`: validate each transaction's account locks (and reject duplicate message
-///      hashes within the entry) *without* taking the locks, then schedule the transactions directly
-///      onto `bank`'s installed unified scheduler. The scheduler orders conflicts across entries
-///      itself, so no account locks are held here.
-///    - `Tick`: save it to register after the entries are scheduled.
-/// 2. Register the `Tick` if it's available
-/// 3. Wait for the scheduler's completed execution, so that `Ok(())` means the
-///    entries executed successfully.
-///
-/// Waiting ends the bank's scheduler session; processing further entries against the same bank
-/// requires wrapping it with a freshly taken scheduler again.
-///
-/// This method is for use testing against a single Bank, and assumes `Bank::transaction_count()`
-/// represents the number of transactions executed in this Bank
-#[cfg(feature = "dev-context-only-utils")]
 pub fn process_entries_for_tests(
-    bank: &BankWithScheduler,
+    bank_forks: &Arc<RwLock<BankForks>>,
+    bank: &Bank,
+    start_hash: Hash,
     entries: Vec<Entry>,
+    transaction_status_sender: Option<TransactionStatusSender>,
 ) -> result::Result<(), BlockstoreProcessorError> {
-    let result = schedule_entries_for_tests(bank, entries);
+    let bank_id = bank.bank_id();
+    let tick_hashes = entries
+        .iter()
+        .filter(|entry| entry.is_tick())
+        .map(|entry| entry.hash)
+        .collect_vec();
 
-    // Wait even if scheduling failed, both to surface any transaction execution error like the
-    // replay stage does before freezing the bank, and to return the scheduler to its pool before
-    // `bank` is dropped.
-    let wait_result = bank
-        .wait_for_completed_scheduler()
-        .map_or(Ok(()), |(wait_result, _timings)| wait_result)
-        .map_err(BlockstoreProcessorError::from);
-
-    result.and(wait_result)
-}
-
-#[cfg(feature = "dev-context-only-utils")]
-fn schedule_entries_for_tests(
-    bank: &BankWithScheduler,
-    entries: Vec<Entry>,
-) -> result::Result<(), BlockstoreProcessorError> {
-    let validate_and_hash_transaction = {
-        let bank = bank.clone_with_scheduler();
-        move |unsanitized: UnsanitizedTransactionView<Bytes>| {
-            bank.verify_transaction(unsanitized, TransactionVerificationMode::HashOnly)
-        }
-    };
-
-    let num_txs = entries.iter().map(|entry| entry.transactions.len()).sum();
-    let entries = entry_views_for_tests(entries);
-    let entry::ValidatedHashedTransactions {
-        entries,
-        unverified_signatures,
-    } = entry::validate_and_hash_transactions(
-        entries,
-        num_txs,
-        transaction_hash_verify_thread_pool(),
-        validate_and_hash_transaction,
-    )?;
-    unverified_signatures.verify()?;
-
-    let mut entry_starting_index: usize = bank.transaction_count().try_into().unwrap();
-    let replay_entries = entries.into_iter().map(|entry| {
-        let starting_index = entry_starting_index;
-        if let EntryType::Transactions(ref transactions) = entry {
-            entry_starting_index = entry_starting_index.saturating_add(transactions.len());
-        }
-        Ok(ReplayEntry {
-            entry,
-            starting_index,
-        })
-    });
-
-    if let Some(hash) = schedule_entries(bank, replay_entries)? {
-        bank.register_tick(&hash);
-    }
-    Ok(())
-}
-
-#[cfg(feature = "dev-context-only-utils")]
-// Schedules transactions for execution.
-//
-// Returns the hash of the last tick if a block boundary is reached (the alpentick). The caller must
-// call `bank.register_tick(hash)` with it. We avoid registering it here to allow the caller to
-// queue more async work, as register_tick(alpentick) will drain the scheduler.
-fn schedule_entries(
-    bank: &BankWithScheduler,
-    entries: impl IntoIterator<Item = result::Result<ReplayEntry, BlockstoreProcessorError>>,
-) -> result::Result<Option<Hash>, BlockstoreProcessorError> {
-    for entry in entries {
-        let ReplayEntry {
-            entry,
-            starting_index,
-        } = entry?;
-        match entry {
-            EntryType::Tick(hash) => {
-                if bank.is_block_boundary(bank.tick_height() + 1) {
-                    return Ok(Some(hash));
-                }
-                bank.register_tick(&hash);
-            }
-            EntryType::Transactions(transactions) => {
-                // Any bank replaying transactions must have a scheduler installed. Slot 0 -
-                // the only bank replayed before the scheduler pool is installed - is tick-only,
-                // so it never reaches here.
-                assert!(
-                    bank.has_installed_scheduler(),
-                    "no scheduler installed for bank of slot {} during replay",
-                    bank.slot()
-                );
-                validate_entry_transactions(
-                    &transactions,
-                    bank.get_transaction_account_lock_limits(),
-                )?;
-
-                let indexes = starting_index..starting_index + transactions.len();
-                // Widening usize index to OrderedTaskId (= u128) won't ever fail.
-                let task_ids = indexes.map(|i| i.try_into().unwrap());
-
-                bank.schedule_transaction_executions(transactions.into_iter().zip_eq(task_ids))?;
-            }
+    let shutdown_signal = Arc::new(AtomicBool::new(false));
+    let stage = block_verification_stage::run_scheduler(
+        block_verification_stage::SchedulerConfig::default(),
+        shutdown_signal.clone(),
+        bank_forks.clone(),
+        block_verification_stage::TransactionExecutionContext {
+            transaction_status_sender,
+            ..block_verification_stage::TransactionExecutionContext::default()
+        },
+    );
+    let mut block_verification_sessions = BlockVerificationSessions::new(stage);
+    let session =
+        block_verification_sessions.get_or_begin_session(bank_id, bank.slot(), start_hash)?;
+    if let Some(session) = session {
+        for entry in entry_views_for_tests(entries) {
+            session.submit_entry(entry)?;
         }
     }
-    Ok(None)
-}
+    block_verification_sessions.notify_all_entries_submitted(bank_id)?;
+    let outcome = block_verification_sessions.wait_for_outcome(bank_id)?;
 
-#[cfg(feature = "dev-context-only-utils")]
-/// Validate an entry's transactions before scheduling: each transaction's account
-/// locks (count and duplicates). Does not take account locks - the unified scheduler orders conflicts.
-fn validate_entry_transactions(
-    transactions: &[ReplayTransaction],
-    tx_account_lock_limits: TransactionAccountLockLimits,
-) -> Result<()> {
-    for transaction in transactions {
-        validate_account_locks(
-            transaction.account_keys(),
-            tx_account_lock_limits.for_version(transaction.version().into())?,
-        )?;
+    shutdown_signal.store(true, Ordering::Relaxed);
+    block_verification_sessions
+        .join()
+        .expect("the block verification stage shuts down once signalled");
+
+    let mut progress = ConfirmationProgress::new(start_hash);
+    complete_slot(bank, &mut progress, outcome, &Pubkey::default(), None)?;
+    for tick_hash in tick_hashes {
+        bank.register_tick(&tick_hash);
     }
-
     Ok(())
 }
 
@@ -414,11 +292,7 @@ pub(crate) fn process_blockstore_for_bank_0(
 
     info!("Processing ledger for slot 0...");
     process_bank_0(
-        &bank_forks
-            .read()
-            .unwrap()
-            .get_with_scheduler(bank0_slot)
-            .unwrap(),
+        &bank_forks.read().unwrap().get(bank0_slot).unwrap(),
         blockstore,
         opts,
         transaction_status_sender,
@@ -602,7 +476,7 @@ fn verify_ticks<D: AsRef<[u8]>>(
 #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
 fn confirm_full_slot(
     blockstore: &Blockstore,
-    bank: &BankWithScheduler,
+    bank: &Arc<Bank>,
     shred_version: u16,
     block_verification_sessions: &mut BlockVerificationSessions,
     opts: &ProcessOptions,
@@ -766,7 +640,7 @@ impl ConfirmationProgress {
 #[allow(clippy::too_many_arguments)]
 pub fn confirm_slot(
     blockstore: &Blockstore,
-    bank: &BankWithScheduler,
+    bank: &Arc<Bank>,
     shred_version: u16,
     block_verification_sessions: &mut BlockVerificationSessions,
     timing: &mut ConfirmationTiming,
@@ -950,7 +824,7 @@ pub fn confirm_slot(
 }
 
 pub fn complete_slot(
-    bank: &BankWithScheduler,
+    bank: &Bank,
     progress: &mut ConfirmationProgress,
     outcome: BlockVerificationOutcome,
     my_pubkey: &Pubkey,
@@ -986,7 +860,7 @@ pub fn complete_slot(
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
 fn confirm_slot_entries(
-    bank: &BankWithScheduler,
+    bank: &Arc<Bank>,
     slot_entries_load_result: (&[EntryView<Bytes>], u64, bool),
     timing: &mut ConfirmationTiming,
     progress: &mut ConfirmationProgress,
@@ -1094,7 +968,7 @@ fn confirm_slot_entries(
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
 fn process_bank_0(
-    bank0: &BankWithScheduler,
+    bank0: &Arc<Bank>,
     blockstore: &Blockstore,
     opts: &ProcessOptions,
     transaction_status_sender: Option<&TransactionStatusSender>,
@@ -1171,7 +1045,7 @@ fn cleanup_outdated_tower_bft_startup_banks(
 /// `pending_slots` is the current child blocks left to be processed. We clear and update
 /// this with the children of `genesis_slot` instead.
 fn cleanup_and_populate_pending_from_alpenglow_genesis(
-    first_alpenglow_bank: &BankWithScheduler,
+    first_alpenglow_bank: &Arc<Bank>,
     genesis_slot: Slot,
     bank_forks: &RwLock<BankForks>,
     blockstore: &Blockstore,
@@ -1509,7 +1383,7 @@ fn load_frozen_forks(
             // Block must be frozen by this point; otherwise,
             // process_single_slot() would have errored above.
             assert!(bank.is_frozen());
-            all_banks.insert(bank.slot(), bank.clone_with_scheduler());
+            all_banks.insert(bank.slot(), bank.clone());
             m.stop();
             process_single_slot_us += m.as_us();
 
@@ -1539,7 +1413,7 @@ fn load_frozen_forks(
 
                             // Ensure cluster-confirmed root and parents are set as root in blockstore
                             let mut rooted_slots = vec![];
-                            let mut new_root_bank = cluster_root_bank.clone_without_scheduler();
+                            let mut new_root_bank = cluster_root_bank.clone();
                             loop {
                                 if new_root_bank.slot() == root { break; } // Found the last root in the chain, yay!
                                 assert!(new_root_bank.slot() > root);
@@ -1764,7 +1638,7 @@ fn reset_dead_if_primary_access(blockstore: &Blockstore, slot: Slot) {
 #[allow(clippy::too_many_arguments)]
 pub fn process_single_slot(
     blockstore: &Blockstore,
-    bank: &BankWithScheduler,
+    bank: &Arc<Bank>,
     shred_version: u16,
     block_verification_sessions: &mut BlockVerificationSessions,
     opts: &ProcessOptions,
@@ -1898,7 +1772,6 @@ pub mod tests {
             blockstore_options::{AccessType, BlockstoreOptions},
             genesis_utils::{
                 GenesisConfigInfo, bootstrap_validator_stake_lamports, create_genesis_config,
-                create_genesis_config_with_leader,
             },
             shred::{ProcessShredsStats, Shred, Shredder},
         },
@@ -1907,7 +1780,6 @@ pub mod tests {
             consensus_message::{Block, BlockId},
         },
         crossbeam_channel::bounded,
-        rand::{Rng, rng},
         solana_account::{AccountSharedData, WritableAccount},
         solana_bls_signatures::{BLS_SIGNATURE_AFFINE_SIZE, Signature as BLSSignature},
         solana_entry::{
@@ -1934,20 +1806,14 @@ pub mod tests {
                 self, ValidatorVoteKeypairs, create_genesis_config_with_tower_leader,
                 create_genesis_config_with_tower_vote_accounts,
             },
-            installed_scheduler_pool::{
-                InstalledSchedulerPool, MockInstalledScheduler, MockUninstalledScheduler,
-                SchedulerAborted, SchedulingContext,
-            },
             transaction_execution::TransactionStatusMessage,
         },
         solana_shred_version::compute_shred_version,
         solana_signer::Signer,
-        solana_svm_timings::ExecuteTimings,
         solana_system_interface::error::SystemError,
         solana_system_transaction as system_transaction,
         solana_transaction::Transaction,
         solana_transaction_error::TransactionError,
-        solana_unified_scheduler_pool::DefaultSchedulerPool,
         solana_vote::{vote_account::VoteAccount, vote_transaction},
         solana_vote_program::{
             self,
@@ -1956,7 +1822,7 @@ pub mod tests {
         std::{
             assert_matches,
             collections::BTreeSet,
-            sync::{Arc, Mutex, RwLock, atomic::Ordering},
+            sync::{Arc, RwLock, atomic::Ordering},
             thread,
         },
         test_case::test_case,
@@ -2101,32 +1967,6 @@ pub mod tests {
                 test_process_blockstore(genesis_config, &read_only_blockstore, opts)
             }
         }
-    }
-
-    fn take_bank_with_scheduler_for_tests(
-        pool: &Arc<DefaultSchedulerPool>,
-        bank: Arc<Bank>,
-    ) -> BankWithScheduler {
-        let context = SchedulingContext::new(bank.clone());
-        let scheduler = pool.take_scheduler(context).unwrap();
-        BankWithScheduler::new(bank, Some(scheduler))
-    }
-
-    fn process_entries_with_pool_for_tests(
-        pool: &Arc<DefaultSchedulerPool>,
-        bank: &Arc<Bank>,
-        entries: Vec<Entry>,
-    ) -> result::Result<(), BlockstoreProcessorError> {
-        let bank = take_bank_with_scheduler_for_tests(pool, bank.clone());
-        process_entries_for_tests(&bank, entries)
-    }
-
-    fn process_entries_for_tests_with_scheduler(
-        bank: &Arc<Bank>,
-        entries: Vec<Entry>,
-    ) -> result::Result<(), BlockstoreProcessorError> {
-        let pool = DefaultSchedulerPool::new_for_verification(None, None, None, None, None);
-        process_entries_with_pool_for_tests(&pool, bank, entries)
     }
 
     #[test]
@@ -2764,7 +2604,7 @@ pub mod tests {
             mint_keypair,
             ..
         } = create_genesis_config(2);
-        let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
         let keypair = Keypair::new();
         let slot_entries = create_ticks(genesis_config.ticks_per_slot, 1, genesis_config.hash());
         let tx = system_transaction::transfer(
@@ -2781,7 +2621,14 @@ pub mod tests {
         );
 
         // Now ensure the TX is accepted despite pointing to the ID of an empty entry.
-        process_entries_for_tests_with_scheduler(&bank, slot_entries).unwrap();
+        process_entries_for_tests(
+            &bank_forks,
+            &bank,
+            genesis_config.hash(),
+            slot_entries,
+            None,
+        )
+        .unwrap();
         assert_eq!(bank.process_transaction(&tx), Ok(()));
     }
 
@@ -2893,12 +2740,13 @@ pub mod tests {
     #[test]
     fn test_process_entries_tick() {
         let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(1000);
-        let bank = Arc::new(Bank::new_for_tests(&genesis_config));
+        let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
 
         // ensure bank can process a tick
         assert_eq!(bank.tick_height(), 0);
         let tick = next_entry(&genesis_config.hash(), 1, vec![]);
-        process_entries_for_tests_with_scheduler(&bank, vec![tick]).unwrap();
+        process_entries_for_tests(&bank_forks, &bank, genesis_config.hash(), vec![tick], None)
+            .unwrap();
         assert_eq!(bank.tick_height(), 1);
     }
 
@@ -2909,7 +2757,7 @@ pub mod tests {
             mint_keypair,
             ..
         } = create_genesis_config(1000);
-        let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
         let keypair1 = Keypair::new();
         let keypair2 = Keypair::new();
 
@@ -2930,7 +2778,8 @@ pub mod tests {
             bank.last_blockhash(),
         );
         let entry_2 = next_entry(&entry_1.hash, 1, vec![tx]);
-        process_entries_for_tests_with_scheduler(&bank, vec![entry_1, entry_2]).unwrap();
+        process_entries_for_tests(&bank_forks, &bank, blockhash, vec![entry_1, entry_2], None)
+            .unwrap();
         assert_eq!(bank.get_balance(&keypair1.pubkey()), 2);
         assert_eq!(bank.get_balance(&keypair2.pubkey()), 2);
         assert_eq!(bank.last_blockhash(), blockhash);
@@ -2943,7 +2792,7 @@ pub mod tests {
             mint_keypair,
             ..
         } = create_genesis_config(1000);
-        let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
         let keypair1 = Keypair::new();
         let keypair2 = Keypair::new();
         let keypair3 = Keypair::new();
@@ -2983,9 +2832,12 @@ pub mod tests {
             ],
         );
 
-        process_entries_for_tests_with_scheduler(
+        process_entries_for_tests(
+            &bank_forks,
             &bank,
+            bank.last_blockhash(),
             vec![entry_1_to_mint, entry_2_to_3_mint_to_1],
+            None,
         )
         .unwrap();
 
@@ -3001,7 +2853,7 @@ pub mod tests {
             mint_keypair,
             ..
         } = create_genesis_config(1000);
-        let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
         let keypair1 = Keypair::new();
         let keypair2 = Keypair::new();
         let keypair3 = Keypair::new();
@@ -3054,16 +2906,19 @@ pub mod tests {
         );
 
         assert_matches!(
-            process_entries_for_tests_with_scheduler(
+            process_entries_for_tests(
+                &bank_forks,
                 &bank,
+                bank.last_blockhash(),
                 vec![entry_1_to_mint.clone(), entry_2_to_3_mint_to_1.clone()],
+                None
             ),
             Err(BlockstoreProcessorError::InvalidTransaction(
                 TransactionError::BlockhashNotFound
             ))
         );
 
-        // The scheduler commits each transaction individually and aborts asynchronously,
+        // The stage commits each transaction individually and aborts asynchronously,
         // so the other transactions may or may not have been committed by now; only the failing
         // transaction is guaranteed not to have landed. In production such a block is marked
         // dead and its bank discarded, so any partial commit is never visible.
@@ -3084,7 +2939,7 @@ pub mod tests {
         }
         drop(batch2);
 
-        // ensure the bank still processes new entries after the aborted scheduler; keypair4's
+        // ensure the bank still processes new entries after the aborted block; keypair4's
         // only prior transaction was the one guaranteed to have failed, so this outcome is
         // deterministic
         let pubkey5 = Pubkey::new_unique();
@@ -3099,7 +2954,13 @@ pub mod tests {
             )],
         );
         assert_matches!(
-            process_entries_for_tests_with_scheduler(&bank, vec![entry_3]),
+            process_entries_for_tests(
+                &bank_forks,
+                &bank,
+                entry_2_to_3_mint_to_1.hash,
+                vec![entry_3],
+                None
+            ),
             Ok(())
         );
         assert_eq!(bank.get_balance(&keypair4.pubkey()), 3);
@@ -3182,7 +3043,7 @@ pub mod tests {
 
         let mock_program_id = Pubkey::new_unique();
 
-        let (bank, _bank_forks) = Bank::new_with_mockup_builtin_for_tests(
+        let (bank, bank_forks) = Bank::new_with_mockup_builtin_for_tests(
             &genesis_config,
             mock_program_id,
             MockBuiltinOk::register,
@@ -3200,7 +3061,8 @@ pub mod tests {
         );
 
         let entry = next_entry(&bank.last_blockhash(), 1, vec![tx]);
-        let result = process_entries_for_tests_with_scheduler(&bank, vec![entry]);
+        let result =
+            process_entries_for_tests(&bank_forks, &bank, bank.last_blockhash(), vec![entry], None);
         bank.freeze();
         let ok_bank_details = SlotDetails::new_from_bank(&bank, true).unwrap();
         assert!(result.is_ok());
@@ -3226,7 +3088,7 @@ pub mod tests {
         let mut err_bank_details = None;
 
         (0..get_instruction_errors().len()).for_each(|err| {
-            let (bank, _bank_forks) = Bank::new_with_mockup_builtin_for_tests(
+            let (bank, bank_forks) = Bank::new_with_mockup_builtin_for_tests(
                 &genesis_config,
                 mock_program_id,
                 MockBuiltinErr::register,
@@ -3245,7 +3107,13 @@ pub mod tests {
 
             let entry = next_entry(&bank.last_blockhash(), 1, vec![tx]);
             let bank = Arc::new(bank);
-            let result = process_entries_for_tests_with_scheduler(&bank, vec![entry]);
+            let result = process_entries_for_tests(
+                &bank_forks,
+                &bank,
+                bank.last_blockhash(),
+                vec![entry],
+                None,
+            );
             assert!(result.is_ok()); // No failing transaction error - only instruction errors
             bank.freeze();
             let bank_details = SlotDetails::new_from_bank(&bank, true).unwrap();
@@ -3289,7 +3157,7 @@ pub mod tests {
             ..
         } = create_genesis_config(1000);
         let bank = Bank::new_for_tests(&genesis_config);
-        let (bank, _bank_forks) = bank.wrap_with_bank_forks_for_tests();
+        let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
         let keypair1 = Keypair::new();
         let keypair2 = Keypair::new();
         let keypair3 = Keypair::new();
@@ -3361,14 +3229,17 @@ pub mod tests {
         // keypair3=3
 
         // transactions within an entry may read/write and write/write the same accounts, so the
-        // colliding entry is valid and the scheduler orders the conflicts itself
-        let result = process_entries_for_tests_with_scheduler(
+        // colliding entry is valid and the stage orders the conflicts itself
+        let result = process_entries_for_tests(
+            &bank_forks,
             &bank,
+            bank.last_blockhash(),
             vec![
                 entry_1_to_mint,
                 entry_2_to_3_and_1_to_mint,
                 entry_conflict_itself,
             ],
+            None,
         );
 
         let balances = [
@@ -3391,7 +3262,7 @@ pub mod tests {
             ..
         } = create_genesis_config(1000);
         let bank = Bank::new_for_tests(&genesis_config);
-        let (bank, _bank_forks) = bank.wrap_with_bank_forks_for_tests();
+        let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
         let keypair1 = Keypair::new();
         let keypair2 = Keypair::new();
 
@@ -3399,7 +3270,7 @@ pub mod tests {
         assert_matches!(bank.transfer(5, &mint_keypair, &keypair1.pubkey()), Ok(_));
         assert_matches!(bank.transfer(5, &mint_keypair, &keypair2.pubkey()), Ok(_));
 
-        // The scheduler executes identical transactions sequentially. The first transfer commits,
+        // The stage executes identical transactions sequentially. The first transfer commits,
         // then the status cache rejects the second as already processed.
 
         let entry_1_to_2_twice = next_entry(
@@ -3421,7 +3292,13 @@ pub mod tests {
             ],
         );
 
-        let result = process_entries_for_tests_with_scheduler(&bank, vec![entry_1_to_2_twice]);
+        let result = process_entries_for_tests(
+            &bank_forks,
+            &bank,
+            bank.last_blockhash(),
+            vec![entry_1_to_2_twice],
+            None,
+        );
 
         assert_matches!(
             result,
@@ -3438,7 +3315,7 @@ pub mod tests {
             mint_keypair,
             ..
         } = create_genesis_config(1000);
-        let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
         let keypair1 = Keypair::new();
         let keypair2 = Keypair::new();
         let keypair3 = Keypair::new();
@@ -3468,7 +3345,8 @@ pub mod tests {
         let tx =
             system_transaction::transfer(&keypair2, &keypair4.pubkey(), 1, bank.last_blockhash());
         let entry_2 = next_entry(&entry_1.hash, 1, vec![tx]);
-        process_entries_for_tests_with_scheduler(&bank, vec![entry_1, entry_2]).unwrap();
+        process_entries_for_tests(&bank_forks, &bank, blockhash, vec![entry_1, entry_2], None)
+            .unwrap();
         assert_eq!(bank.get_balance(&keypair3.pubkey()), 1);
         assert_eq!(bank.get_balance(&keypair4.pubkey()), 1);
         assert_eq!(bank.last_blockhash(), blockhash);
@@ -3481,7 +3359,7 @@ pub mod tests {
             mint_keypair,
             ..
         } = create_genesis_config(1_000_000_000);
-        let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
 
         const NUM_TRANSFERS_PER_ENTRY: usize = 8;
         const NUM_TRANSFERS: usize = NUM_TRANSFERS_PER_ENTRY * 32;
@@ -3523,10 +3401,11 @@ pub mod tests {
                     &solana_pubkey::new_rand(),
                 ));
 
-                next_entry_mut(&mut hash, 0, transactions)
+                next_entry_mut(&mut hash, 1, transactions)
             })
             .collect();
-        process_entries_for_tests_with_scheduler(&bank, entries).unwrap();
+        process_entries_for_tests(&bank_forks, &bank, bank.last_blockhash(), entries, None)
+            .unwrap();
     }
 
     #[test]
@@ -3545,7 +3424,7 @@ pub mod tests {
             ..
         } = create_genesis_config((num_accounts + 1) as u64 * initial_lamports);
 
-        let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
 
         let mut keypairs: Vec<Keypair> = vec![];
 
@@ -3586,7 +3465,8 @@ pub mod tests {
 
         // Transfer lamports to each other
         let entry = next_entry(&bank.last_blockhash(), 1, tx_vector);
-        process_entries_for_tests_with_scheduler(&bank, vec![entry]).unwrap();
+        process_entries_for_tests(&bank_forks, &bank, bank.last_blockhash(), vec![entry], None)
+            .unwrap();
         bank.squash();
 
         // Even number keypair should have balance of 2 * initial_lamports and
@@ -3614,7 +3494,7 @@ pub mod tests {
         if !relax_fee_payer_constraint {
             bank.deactivate_feature(&agave_feature_set::relax_fee_payer_constraint::id());
         }
-        let (bank, _bank_forks) = bank.wrap_with_bank_forks_for_tests();
+        let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
         let keypair1 = Keypair::new();
         let keypair2 = Keypair::new();
         let keypair3 = Keypair::new();
@@ -3648,8 +3528,14 @@ pub mod tests {
         let tx =
             system_transaction::transfer(&keypair1, &keypair4.pubkey(), 1, bank.last_blockhash());
         let entry_2 = next_entry(&tick.hash, 1, vec![tx]);
-        process_entries_for_tests_with_scheduler(&bank, vec![entry_1, tick, entry_2.clone()])
-            .unwrap();
+        process_entries_for_tests(
+            &bank_forks,
+            &bank,
+            blockhash,
+            vec![entry_1, tick, entry_2.clone()],
+            None,
+        )
+        .unwrap();
         assert_eq!(bank.get_balance(&keypair3.pubkey()), 1);
         assert_eq!(bank.get_balance(&keypair4.pubkey()), 1);
 
@@ -3657,7 +3543,7 @@ pub mod tests {
         let tx =
             system_transaction::transfer(&keypair2, &keypair3.pubkey(), 1, bank.last_blockhash());
         let entry_3 = next_entry(&entry_2.hash, 1, vec![tx]);
-        let res = process_entries_for_tests_with_scheduler(&bank, vec![entry_3]);
+        let res = process_entries_for_tests(&bank_forks, &bank, entry_2.hash, vec![entry_3], None);
         if relax_fee_payer_constraint {
             res.unwrap();
         } else {
@@ -3744,7 +3630,7 @@ pub mod tests {
             ..
         } = create_genesis_config(11_000);
         let bank = Bank::new_for_tests(&genesis_config);
-        let (bank, _bank_forks) = bank.wrap_with_bank_forks_for_tests();
+        let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
         let keypair1 = Keypair::new();
         let keypair2 = Keypair::new();
         let success_tx = system_transaction::transfer(
@@ -3769,7 +3655,14 @@ pub mod tests {
             ],
         );
 
-        process_entries_for_tests_with_scheduler(&bank, vec![entry_1_to_mint]).unwrap();
+        process_entries_for_tests(
+            &bank_forks,
+            &bank,
+            bank.last_blockhash(),
+            vec![entry_1_to_mint],
+            None,
+        )
+        .unwrap();
 
         assert_eq!(
             bank.process_transaction(&test_tx),
@@ -3846,7 +3739,7 @@ pub mod tests {
 
         // Set up bank1
         let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis_config));
-        let bank0 = bank_forks.read().unwrap().get_with_scheduler(0).unwrap();
+        let bank0 = bank_forks.read().unwrap().get(0).unwrap();
         let opts = ProcessOptions {
             run_verification: true,
             ..ProcessOptions::default()
@@ -3863,8 +3756,7 @@ pub mod tests {
         )
         .unwrap();
         let bank0_last_blockhash = bank0.last_blockhash();
-        let bank1_child =
-            Bank::new_from_parent(bank0.clone_without_scheduler(), SlotLeader::default(), 1);
+        let bank1_child = Bank::new_from_parent(bank0.clone(), SlotLeader::default(), 1);
         let bank1 = bank_forks.write().unwrap().insert(bank1_child);
         confirm_full_slot(
             &blockstore,
@@ -3916,114 +3808,6 @@ pub mod tests {
         verify_fork_infos(&bank_forks);
     }
 
-    #[test]
-    #[ignore]
-    fn test_process_entries_stress() {
-        // this test throws lots of rayon threads at process_entries()
-        //  finds bugs in very low-layer stuff
-        agave_logger::setup();
-        let GenesisConfigInfo {
-            genesis_config,
-            mint_keypair,
-            ..
-        } = create_genesis_config(1_000_000_000);
-        let bank = Bank::new_for_tests(&genesis_config);
-        let (mut bank, _bank_forks) = bank.wrap_with_bank_forks_for_tests();
-
-        const NUM_TRANSFERS_PER_ENTRY: usize = 8;
-        const NUM_TRANSFERS: usize = NUM_TRANSFERS_PER_ENTRY * 32;
-
-        let keypairs: Vec<_> = (0..NUM_TRANSFERS * 2).map(|_| Keypair::new()).collect();
-
-        // give everybody one lamport
-        for keypair in &keypairs {
-            bank.transfer(1, &mint_keypair, &keypair.pubkey())
-                .expect("funding failed");
-        }
-
-        let present_account_key = Keypair::new();
-        let present_account = AccountSharedData::new_with_data(1, vec![0; 10], &Pubkey::default());
-        bank.store_account(&present_account_key.pubkey(), &present_account);
-
-        let mut i = 0;
-        let mut hash = bank.last_blockhash();
-        let mut root: Option<Arc<Bank>> = None;
-        loop {
-            let entries: Vec<_> = (0..NUM_TRANSFERS)
-                .step_by(NUM_TRANSFERS_PER_ENTRY)
-                .map(|i| {
-                    next_entry_mut(&mut hash, 0, {
-                        let mut transactions = (i..i + NUM_TRANSFERS_PER_ENTRY)
-                            .map(|i| {
-                                system_transaction::transfer(
-                                    &keypairs[i],
-                                    &keypairs[i + NUM_TRANSFERS].pubkey(),
-                                    1,
-                                    bank.last_blockhash(),
-                                )
-                            })
-                            .collect::<Vec<_>>();
-
-                        transactions.push(system_transaction::create_account(
-                            &mint_keypair,
-                            &present_account_key, // puts a TX error in results
-                            bank.last_blockhash(),
-                            100,
-                            100,
-                            &solana_pubkey::new_rand(),
-                        ));
-                        transactions
-                    })
-                })
-                .collect();
-            info!("paying iteration {i}");
-            process_entries_for_tests_with_scheduler(&bank, entries).expect("paying failed");
-
-            let entries: Vec<_> = (0..NUM_TRANSFERS)
-                .step_by(NUM_TRANSFERS_PER_ENTRY)
-                .map(|i| {
-                    next_entry_mut(
-                        &mut hash,
-                        0,
-                        (i..i + NUM_TRANSFERS_PER_ENTRY)
-                            .map(|i| {
-                                system_transaction::transfer(
-                                    &keypairs[i + NUM_TRANSFERS],
-                                    &keypairs[i].pubkey(),
-                                    1,
-                                    bank.last_blockhash(),
-                                )
-                            })
-                            .collect::<Vec<_>>(),
-                    )
-                })
-                .collect();
-
-            info!("refunding iteration {i}");
-            process_entries_for_tests_with_scheduler(&bank, entries).expect("refunding failed");
-
-            // advance to next block
-            process_entries_for_tests_with_scheduler(
-                &bank,
-                (0..bank.ticks_per_slot())
-                    .map(|_| next_entry_mut(&mut hash, 1, vec![]))
-                    .collect::<Vec<_>>(),
-            )
-            .expect("process ticks failed");
-
-            if i % 16 == 0 {
-                if let Some(old_root) = root {
-                    old_root.squash();
-                }
-                root = Some(bank.clone());
-            }
-            i += 1;
-
-            let slot = bank.slot() + rng().random_range(1..3);
-            bank = Arc::new(Bank::new_from_parent(bank, SlotLeader::default(), slot));
-        }
-    }
-
     fn get_epoch_schedule(genesis_config: &GenesisConfig) -> EpochSchedule {
         let bank = Bank::new_for_tests(genesis_config);
         bank.epoch_schedule().clone()
@@ -4053,99 +3837,6 @@ pub mod tests {
                 assert!(parent_bank.is_frozen());
             }
         }
-    }
-
-    #[test]
-    fn test_replay_vote_sender() {
-        let validator_keypairs: Vec<_> =
-            (0..10).map(|_| ValidatorVoteKeypairs::new_rand()).collect();
-        let GenesisConfigInfo { genesis_config, .. } =
-            create_genesis_config_with_tower_vote_accounts(
-                1_000_000_000,
-                &validator_keypairs,
-                vec![100; validator_keypairs.len()],
-            );
-        let (bank0, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
-        bank0.freeze();
-
-        let bank1_child = Bank::new_from_parent(bank0.clone(), SlotLeader::new_unique(), 1);
-        let bank1 = bank_forks
-            .write()
-            .unwrap()
-            .insert(bank1_child)
-            .clone_without_scheduler();
-
-        // The new blockhash is going to be the hash of the last tick in the block
-        let bank_1_blockhash = bank1.last_blockhash();
-
-        // Create an transaction that references the new blockhash, should still
-        // be able to find the blockhash if we process transactions all in the same
-        // batch
-        let mut expected_successful_voter_pubkeys = BTreeSet::new();
-        let vote_txs: Vec<_> = validator_keypairs
-            .iter()
-            .enumerate()
-            .map(|(i, validator_keypairs)| {
-                let tower_sync = TowerSync::new_from_slots(vec![0], bank0.hash(), None);
-                if i % 3 == 0 {
-                    // These votes are correct
-                    expected_successful_voter_pubkeys
-                        .insert(validator_keypairs.vote_keypair.pubkey());
-                    vote_transaction::new_tower_sync_transaction(
-                        tower_sync,
-                        bank_1_blockhash,
-                        &validator_keypairs.node_keypair,
-                        &validator_keypairs.vote_keypair,
-                        &validator_keypairs.vote_keypair,
-                        None,
-                    )
-                } else if i % 3 == 1 {
-                    // These have the wrong authorized voter
-                    vote_transaction::new_tower_sync_transaction(
-                        tower_sync,
-                        bank_1_blockhash,
-                        &validator_keypairs.node_keypair,
-                        &validator_keypairs.vote_keypair,
-                        &Keypair::new(),
-                        None,
-                    )
-                } else {
-                    // These have an invalid vote for non-existent bank 2
-                    vote_transaction::new_tower_sync_transaction(
-                        TowerSync::from(vec![(bank1.slot() + 1, 1)]),
-                        bank_1_blockhash,
-                        &validator_keypairs.node_keypair,
-                        &validator_keypairs.vote_keypair,
-                        &validator_keypairs.vote_keypair,
-                        None,
-                    )
-                }
-            })
-            .collect();
-        let entry = next_entry(&bank_1_blockhash, 1, vote_txs);
-        let (replay_vote_sender, replay_vote_receiver) = bounded(1024);
-        let pool = DefaultSchedulerPool::new_for_verification(
-            None,
-            None,
-            None,
-            Some(replay_vote_sender),
-            None,
-        );
-        let _ = process_entries_with_pool_for_tests(&pool, &bank1, vec![entry]);
-        let successes: BTreeSet<Pubkey> = replay_vote_receiver
-            .try_iter()
-            .filter_map(|replay_vote| match replay_vote {
-                ReplayVoteMessage::VerifiedExecuted((vote_pubkey, ..))
-                | ReplayVoteMessage::Executed {
-                    parsed_vote: (vote_pubkey, ..),
-                    ..
-                } => Some(vote_pubkey),
-                ReplayVoteMessage::Verified { .. }
-                | ReplayVoteMessage::InvalidBank { .. }
-                | ReplayVoteMessage::BankComplete { .. } => None,
-            })
-            .collect();
-        assert_eq!(successes, expected_successful_voter_pubkeys);
     }
 
     fn make_slot_with_vote_tx(
@@ -4464,38 +4155,6 @@ pub mod tests {
         );
     }
 
-    fn create_test_transactions(
-        mint_keypair: &Keypair,
-        genesis_hash: &Hash,
-    ) -> Vec<ReplayTransaction> {
-        let pubkey = solana_pubkey::new_rand();
-        let keypair2 = Keypair::new();
-        let pubkey2 = solana_pubkey::new_rand();
-        let keypair3 = Keypair::new();
-        let pubkey3 = solana_pubkey::new_rand();
-
-        vec![
-            ReplayTransaction::from(system_transaction::transfer(
-                mint_keypair,
-                &pubkey,
-                1,
-                *genesis_hash,
-            )),
-            ReplayTransaction::from(system_transaction::transfer(
-                &keypair2,
-                &pubkey2,
-                1,
-                *genesis_hash,
-            )),
-            ReplayTransaction::from(system_transaction::transfer(
-                &keypair3,
-                &pubkey3,
-                1,
-                *genesis_hash,
-            )),
-        ]
-    }
-
     #[test]
     fn test_complete_slot_fails_block_with_invalid_signature() {
         let GenesisConfigInfo {
@@ -4505,7 +4164,6 @@ pub mod tests {
         } = create_genesis_config(100 * LAMPORTS_PER_SOL);
         let genesis_hash = genesis_config.hash();
         let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
-        let bank = BankWithScheduler::new_without_scheduler(bank);
         let mut block_verification_sessions =
             new_block_verification_sessions_for_tests(&bank_forks);
 
@@ -4535,128 +4193,6 @@ pub mod tests {
                 TransactionError::SignatureFailure
             ))
         );
-    }
-
-    #[test]
-    fn test_process_entries_tick_only_requires_no_scheduler() {
-        // A tick-only slot (e.g. slot 0, replayed before the scheduler pool is
-        // installed) has no transaction entries, so it must process without one.
-        let genesis_config = create_genesis_config(100).genesis_config;
-        let bank = BankWithScheduler::new_without_scheduler(Arc::new(Bank::new_for_tests(
-            &genesis_config,
-        )));
-        let tick = next_entry(&genesis_config.hash(), 1, vec![]);
-        process_entries_for_tests(&bank, vec![tick]).unwrap();
-    }
-
-    #[test]
-    #[should_panic(expected = "no scheduler installed for bank of slot 0")]
-    fn test_process_entries_asserts_installed_scheduler() {
-        // Given: a bank with no scheduler installed and a single transaction entry
-        let GenesisConfigInfo {
-            genesis_config,
-            mint_keypair,
-            ..
-        } = create_genesis_config(100);
-        let bank = BankWithScheduler::new_without_scheduler(Arc::new(Bank::new_for_tests(
-            &genesis_config,
-        )));
-        let tx = system_transaction::transfer(
-            &mint_keypair,
-            &Pubkey::new_unique(),
-            1,
-            genesis_config.hash(),
-        );
-        let entry = next_entry(&genesis_config.hash(), 1, vec![tx]);
-
-        // When: processing the entry
-        // Then: unreachable; the missing-scheduler assert must have fired
-        let _ = process_entries_for_tests(&bank, vec![entry]);
-    }
-
-    fn do_test_process_entries(should_succeed: bool) {
-        agave_logger::setup();
-        let dummy_leader_pubkey = solana_pubkey::new_rand();
-        let GenesisConfigInfo {
-            genesis_config,
-            mint_keypair,
-            ..
-        } = create_genesis_config_with_leader(500, &dummy_leader_pubkey, 100);
-        let bank = Arc::new(Bank::new_for_tests(&genesis_config));
-        let context = SchedulingContext::new(bank.clone());
-
-        let txs = create_test_transactions(&mint_keypair, &genesis_config.hash());
-
-        let mut mocked_scheduler = MockInstalledScheduler::new();
-        let seq = Arc::new(Mutex::new(mockall::Sequence::new()));
-        let seq_cloned = seq.clone();
-        mocked_scheduler
-            .expect_context()
-            .times(1)
-            .in_sequence(&mut seq.lock().unwrap())
-            .return_const(context);
-        if should_succeed {
-            mocked_scheduler
-                .expect_schedule_execution()
-                .times(txs.len())
-                .returning(|_, _| Ok(()));
-        } else {
-            // mocked_scheduler isn't async; so short-circuiting behavior is quite visible in that
-            // .times(1) is called instead of .times(txs.len()), not like the succeeding case
-            mocked_scheduler
-                .expect_schedule_execution()
-                .times(1)
-                .returning(|_, _| Err(SchedulerAborted));
-            mocked_scheduler
-                .expect_recover_error_after_abort()
-                .times(1)
-                .returning(|| TransactionError::InsufficientFundsForFee);
-        }
-        mocked_scheduler
-            .expect_wait_for_termination()
-            .with(mockall::predicate::eq(true))
-            .times(1)
-            .in_sequence(&mut seq.lock().unwrap())
-            .returning(move |_| {
-                let mut mocked_uninstalled_scheduler = MockUninstalledScheduler::new();
-                mocked_uninstalled_scheduler
-                    .expect_return_to_pool()
-                    .times(1)
-                    .in_sequence(&mut seq_cloned.lock().unwrap())
-                    .returning(|| ());
-                (
-                    (Ok(()), ExecuteTimings::default()),
-                    Box::new(mocked_uninstalled_scheduler),
-                )
-            });
-        let bank = BankWithScheduler::new(bank, Some(Box::new(mocked_scheduler)));
-
-        let replay_entry = ReplayEntry {
-            entry: EntryType::Transactions(txs),
-            starting_index: 0,
-        };
-
-        let result = schedule_entries(&bank, std::iter::once(Ok(replay_entry)));
-        if should_succeed {
-            assert_matches!(result, Ok(None));
-        } else {
-            assert_matches!(
-                result,
-                Err(BlockstoreProcessorError::InvalidTransaction(
-                    TransactionError::InsufficientFundsForFee
-                ))
-            );
-        }
-    }
-
-    #[test]
-    fn test_process_entries_success() {
-        do_test_process_entries(true);
-    }
-
-    #[test]
-    fn test_process_entries_failure() {
-        do_test_process_entries(false);
     }
 
     fn confirm_slot_with_block_markers_common(
@@ -4899,7 +4435,7 @@ pub mod tests {
 
     fn new_alpenglow_bank_at_slot_1(
         genesis_config: &GenesisConfig,
-    ) -> (Arc<RwLock<BankForks>>, BankWithScheduler) {
+    ) -> (Arc<RwLock<BankForks>>, Arc<Bank>) {
         let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(genesis_config));
         let bank0 = bank_forks.read().unwrap().get(0).unwrap();
         let mut bank1 = Bank::new_from_parent(bank0, SlotLeader::default(), 1);
@@ -5191,8 +4727,7 @@ pub mod tests {
                 .get_account(&first_alpenglow_key)
                 .is_some()
         );
-        let first_alpenglow_bank =
-            BankWithScheduler::new_without_scheduler(first_alpenglow_bank.clone());
+        let first_alpenglow_bank = first_alpenglow_bank.clone();
 
         let pending_bank = Bank::new_from_parent(bank0.clone(), SlotLeader::default(), 2);
         pending_bank.store_account(&pending_key, &AccountSharedData::new(1, 0, &owner));
@@ -5389,7 +4924,7 @@ pub mod tests {
             abort_on_invalid_block: true,
             ..ProcessOptions::default()
         };
-        let bank0 = bank_forks.read().unwrap().get_with_scheduler(0).unwrap();
+        let bank0 = bank_forks.read().unwrap().get(0).unwrap();
         let mut block_verification_sessions =
             new_block_verification_sessions_for_tests(&bank_forks);
         process_bank_0(&bank0, &blockstore, &opts, None, None, &migration_status).unwrap();
@@ -5478,59 +5013,6 @@ pub mod tests {
                 .map(|(_, bank, _)| bank.slot())
                 .collect::<BTreeSet<_>>(),
             BTreeSet::from([2, 3])
-        );
-    }
-
-    #[test]
-    fn test_validate_entry_transactions_ok() {
-        let payer = Keypair::new();
-        let hash = Hash::new_unique();
-        let txs = vec![
-            ReplayTransaction::from(system_transaction::transfer(
-                &payer,
-                &Pubkey::new_unique(),
-                1,
-                hash,
-            )),
-            ReplayTransaction::from(system_transaction::transfer(
-                &payer,
-                &Pubkey::new_unique(),
-                1,
-                hash,
-            )),
-        ];
-        assert_eq!(
-            validate_entry_transactions(
-                &txs,
-                TransactionAccountLockLimits {
-                    legacy: 10,
-                    v0: 10,
-                    v1: 10
-                }
-            ),
-            Ok(())
-        );
-    }
-
-    #[test]
-    fn test_validate_entry_transactions_too_many_locks() {
-        let txs = vec![ReplayTransaction::from(system_transaction::transfer(
-            &Keypair::new(),
-            &Pubkey::new_unique(),
-            1,
-            Hash::new_unique(),
-        ))];
-        // transfer touches >1 account; limit of 1 must reject
-        assert_eq!(
-            validate_entry_transactions(
-                &txs,
-                TransactionAccountLockLimits {
-                    legacy: 1,
-                    v0: 1,
-                    v1: 1
-                }
-            ),
-            Err(TransactionError::TooManyAccountLocks)
         );
     }
 }

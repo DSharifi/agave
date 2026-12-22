@@ -89,7 +89,6 @@ use {
         bank_forks_controller::{BankForksCommand, BankForksCommandReceiver, SetRootCommand},
         block_component_processor::BlockComponentProcessorError,
         commitment::BlockCommitmentCache,
-        installed_scheduler_pool::BankWithScheduler,
         leader_schedule_utils::first_of_consecutive_leader_slots,
         snapshot_controller::SnapshotController,
         transaction_execution::{
@@ -234,7 +233,7 @@ fn freshest_leader_window(
 
 struct BankReplayTracker {
     // The bank being replayed.
-    bank: BankWithScheduler,
+    bank: Arc<Bank>,
     // Metrics around replaying this bank.
     replay_stats: Arc<RwLock<ReplaySlotStats>>,
     // Accounting around replaying this bank.
@@ -273,7 +272,7 @@ struct ProcessBankForksContext {
     bank_notification_sender: Option<BankNotificationSenderConfig>,
     transaction_status_sender: Option<TransactionStatusSender>,
     rpc_subscriptions: Option<Arc<RpcSubscriptions>>,
-    drop_bank_sender: Sender<Vec<BankWithScheduler>>,
+    drop_bank_sender: Sender<Vec<Arc<Bank>>>,
     leader_schedule_cache: Arc<LeaderScheduleCache>,
     votor_commitment_sender: Sender<CommitmentAggregationData>,
 }
@@ -458,7 +457,7 @@ pub struct ReplaySenders {
     pub cost_update_sender: Sender<CostUpdate>,
     pub voting_sender: Sender<VoteOp>,
     pub bls_sender: Sender<BLSOp>,
-    pub drop_bank_sender: Sender<Vec<BankWithScheduler>>,
+    pub drop_bank_sender: Sender<Vec<Arc<Bank>>>,
     pub block_metadata_notifier: Option<BlockMetadataNotifierArc>,
     pub dumped_slots_sender: Sender<Vec<(u64, Hash)>>,
     pub votor_event_sender: VotorEventSender,
@@ -2312,17 +2311,16 @@ impl ReplayStage {
             slot_descendants
                 .iter()
                 .chain(std::iter::once(&slot_to_purge))
-                .filter_map(|slot| bank_forks.get_with_scheduler(*slot))
+                .filter_map(|slot| bank_forks.get(*slot))
                 .collect()
         };
         for bank in banks_to_remove {
             bank.quiesce_transaction_execution();
-            let _ = bank.wait_for_completed_scheduler();
         }
 
         // Grab the Slot and BankId's of the banks we need to purge, then clear the banks
         // from BankForks
-        let (slots_to_purge, removed_banks): (Vec<(Slot, BankId)>, Vec<BankWithScheduler>) = {
+        let (slots_to_purge, removed_banks): (Vec<(Slot, BankId)>, Vec<Arc<Bank>>) = {
             let mut w_bank_forks = bank_forks.write().unwrap();
             w_bank_forks.dump_slots(
                 slot_descendants
@@ -2633,7 +2631,6 @@ impl ReplayStage {
         // Wait for any in progress execution
         for bank in banks_to_clear.iter() {
             bank.quiesce_transaction_execution();
-            let _ = bank.wait_for_completed_scheduler();
         }
         for slot in &slots_to_purge {
             let is_stage_shut_down = block_verification_sessions
@@ -3109,7 +3106,7 @@ impl ReplayStage {
     fn replay_blockstore_into_bank(
         my_shred_version: u16,
         process_active_banks_context: &ProcessActiveBanksContext,
-        bank: &BankWithScheduler,
+        bank: &Arc<Bank>,
         replay_stats: &RwLock<ReplaySlotStats>,
         replay_progress: &RwLock<ConfirmationProgress>,
         finalization_cert_sender: &Sender<SmallVec<[Certificate; 2]>>,
@@ -3179,7 +3176,7 @@ impl ReplayStage {
         has_new_vote_been_rooted: &mut bool,
         replay_timing: &mut ReplayLoopTiming,
         voting_sender: &Sender<VoteOp>,
-        drop_bank_sender: &Sender<Vec<BankWithScheduler>>,
+        drop_bank_sender: &Sender<Vec<Arc<Bank>>>,
         wait_to_vote_slot: Option<Slot>,
         migration_status: &MigrationStatus,
         tbft_structs: &mut TowerBFTStructures,
@@ -3722,7 +3719,7 @@ impl ReplayStage {
             .bank_forks
             .read()
             .unwrap()
-            .get_with_scheduler(bank_slot)
+            .get(bank_slot)
         else {
             info!("Abandoning replay of unrooted slot {bank_slot}");
             return None;
@@ -3918,7 +3915,7 @@ impl ReplayStage {
             }
 
             let bank_slot = replay_result.bank_slot;
-            let Some(bank) = &bank_forks.read().unwrap().get_with_scheduler(bank_slot) else {
+            let Some(bank) = &bank_forks.read().unwrap().get(bank_slot) else {
                 info!("Abandoning replay of unrooted slot {bank_slot}");
                 continue;
             };
@@ -4082,7 +4079,7 @@ impl ReplayStage {
                 process_active_banks_context
                     .cost_update_sender
                     .send(CostUpdate::FrozenBank {
-                        bank: bank.clone_without_scheduler(),
+                        bank: bank.clone(),
                         is_leader_block,
                     })
                     .unwrap_or_else(|err| {
@@ -4174,7 +4171,7 @@ impl ReplayStage {
                             .votor_event_sender
                             .send(VotorEvent::Block(CompletedBlock {
                                 slot: bank.slot(),
-                                bank: bank.clone_without_scheduler(),
+                                bank: bank.clone(),
                             }));
                 }
 
@@ -4188,10 +4185,7 @@ impl ReplayStage {
                         .map(|s| s.get_current_declared_work());
                     sender
                         .sender
-                        .send((
-                            BankNotification::Frozen(bank.clone_without_scheduler()),
-                            dependency_work,
-                        ))
+                        .send((BankNotification::Frozen(bank.clone()), dependency_work))
                         .unwrap_or_else(|err| warn!("bank_notification_sender failed: {err:?}"));
                 }
 
@@ -5030,7 +5024,7 @@ impl ReplayStage {
         transaction_status_sender: Option<&TransactionStatusSender>,
         has_new_vote_been_rooted: &mut bool,
         tracked_vote_transactions: &mut Vec<TrackedVoteTransaction>,
-        drop_bank_sender: &Sender<Vec<BankWithScheduler>>,
+        drop_bank_sender: &Sender<Vec<Arc<Bank>>>,
         tbft_structs: &mut TowerBFTStructures,
     ) {
         root_utils::check_and_handle_new_root(
@@ -5125,7 +5119,7 @@ impl ReplayStage {
         highest_super_majority_root: Option<Slot>,
         has_new_vote_been_rooted: &mut bool,
         tracked_vote_transactions: &mut Vec<TrackedVoteTransaction>,
-        drop_bank_sender: &Sender<Vec<BankWithScheduler>>,
+        drop_bank_sender: &Sender<Vec<Arc<Bank>>>,
         tbft_structs: &mut TowerBFTStructures,
     ) {
         root_utils::set_bank_forks_root(

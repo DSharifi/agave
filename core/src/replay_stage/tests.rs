@@ -1111,7 +1111,7 @@ impl SlotStatusNotifierInterface for SlotStatusNotifierForTest {
     }
 }
 
-fn make_complete_slot_entries(bank: &BankWithScheduler, txs: Vec<Transaction>) -> Vec<Entry> {
+fn make_complete_slot_entries(bank: &Arc<Bank>, txs: Vec<Transaction>) -> Vec<Entry> {
     let tx_entry = entry::next_entry(&bank.last_blockhash(), 1, txs);
     let mut entries = entry::create_ticks(bank.ticks_per_slot(), 1, tx_entry.hash);
     entries.insert(0, tx_entry);
@@ -1129,7 +1129,7 @@ struct ReplayedBlock {
     is_dead: bool,
     is_dead_in_blockstore: bool,
     replay_vote_messages: Vec<ReplayVoteMessage>,
-    bank: BankWithScheduler,
+    bank: Arc<Bank>,
 }
 
 fn replay_block_through_block_verification_stage(
@@ -1546,7 +1546,7 @@ where
         assert_eq!(bank0.tick_height(), bank0.max_tick_height());
         let bank1 = Bank::new_from_parent(bank0, SlotLeader::default(), 1);
         bank_forks.write().unwrap().insert(bank1);
-        let bank1 = bank_forks.read().unwrap().get_with_scheduler(1).unwrap();
+        let bank1 = bank_forks.read().unwrap().get(1).unwrap();
         let bank1_progress = progress
             .entry(bank1.slot())
             .or_insert_with(|| ForkProgress::new(bank1.last_blockhash(), None, None, 0, 0));
@@ -1815,11 +1815,7 @@ fn test_write_persist_transaction_status() {
             .unwrap();
 
         let child_bank = Bank::new_from_parent(bank0, SlotLeader::default(), 1);
-        let bank1 = bank_forks
-            .write()
-            .unwrap()
-            .insert(child_bank)
-            .clone_without_scheduler();
+        let bank1 = bank_forks.write().unwrap().insert(child_bank);
         let slot = bank1.slot();
 
         let (entries, test_signatures) = create_test_transaction_entries(
@@ -1829,6 +1825,7 @@ fn test_write_persist_transaction_status() {
         populate_blockstore_for_tests(
             entries,
             bank1,
+            &bank_forks,
             blockstore.clone(),
             Arc::new(AtomicU64::default()),
         );
@@ -2940,7 +2937,7 @@ fn test_switch_bank_purges_cleared_descendants() {
     assert!(bank_forks.read().unwrap().get(1).is_some());
     assert!(bank_forks.read().unwrap().get(2).is_some());
 
-    blockstore.insert_shreds_for_bank(leader_bank.clone_without_scheduler());
+    blockstore.insert_shreds_for_bank(leader_bank.clone());
     ReplayStage::process_switch_bank_events(
         &Pubkey::new_unique(),
         &latest_switch_request,
@@ -6844,7 +6841,7 @@ fn test_initialize_progress_and_fork_choice_with_duplicates() {
 
     // Set up bank0
     let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis_config));
-    let bank0 = bank_forks.read().unwrap().get_with_scheduler(0).unwrap();
+    let bank0 = bank_forks.read().unwrap().get(0).unwrap();
     let shred_version = compute_shred_version(&genesis_config.hash(), None);
     let mut block_verification_sessions = block_verification_sessions_for_tests(&bank_forks);
 
@@ -6864,8 +6861,7 @@ fn test_initialize_progress_and_fork_choice_with_duplicates() {
     blockstore.store_duplicate_slot(4, vec![], vec![]).unwrap();
     blockstore.store_duplicate_slot(5, vec![], vec![]).unwrap();
 
-    let bank1_child =
-        Bank::new_from_parent(bank0.clone_without_scheduler(), SlotLeader::default(), 1);
+    let bank1_child = Bank::new_from_parent(bank0.clone(), SlotLeader::default(), 1);
     let bank1 = bank_forks.write().unwrap().insert(bank1_child);
     confirm_full_slot(
         &blockstore,
