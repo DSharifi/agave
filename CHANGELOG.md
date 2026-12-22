@@ -28,6 +28,8 @@ Release channels have their own copy of this changelog:
 
 #### Changes
 
+* `--replay-forks-threads` is deprecated and has no effect. Forks are replayed serially, as they were by default.
+
 ### CLI
 
 #### Breaking

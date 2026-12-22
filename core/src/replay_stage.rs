@@ -50,7 +50,6 @@ use {
     },
     crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, select},
     itertools::Itertools,
-    rayon::{ThreadPool, prelude::*},
     smallvec::SmallVec,
     solana_accounts_db::contains::Contains,
     solana_clock::Slot,
@@ -110,7 +109,7 @@ use {
         result,
         sync::{
             Arc, RwLock,
-            atomic::{AtomicBool, AtomicU64, Ordering},
+            atomic::{AtomicBool, Ordering},
         },
         thread::{self, Builder, JoinHandle},
         time::{Duration, Instant},
@@ -166,11 +165,6 @@ pub enum HeaviestForkFailures {
         /* Observed stake */ u64,
         /* Total stake */ u64,
     ),
-}
-
-enum ForkReplayMode {
-    Serial,
-    Parallel(ThreadPool),
 }
 
 #[derive(Debug, Error)]
@@ -280,7 +274,6 @@ struct ProcessActiveBanksContext {
     ancestor_hashes_replay_update_sender: AncestorHashesReplayUpdateSender,
     block_metadata_notifier: Option<BlockMetadataNotifierArc>,
     votor_event_sender: VotorEventSender,
-    replay_mode: ForkReplayMode,
     replay_verification_worker_pool: ReplayVerificationWorkerPool,
     migration_status: Arc<MigrationStatus>,
 }
@@ -449,7 +442,6 @@ pub struct ReplayStageConfig {
     // Stops voting until this slot has been reached. Should be used to avoid
     // duplicate voting which can lead to slashing.
     pub wait_to_vote_slot: Option<Slot>,
-    pub replay_forks_threads: NonZeroUsize,
     pub replay_transactions_threads: NonZeroUsize,
     pub blockstore: Arc<Blockstore>,
     pub bank_forks: Arc<RwLock<BankForks>>,
@@ -771,7 +763,6 @@ impl ReplayStage {
             wait_for_vote_to_start_leader,
             tower_storage,
             wait_to_vote_slot,
-            replay_forks_threads,
             replay_transactions_threads,
             blockstore,
             bank_forks,
@@ -918,17 +909,6 @@ impl ReplayStage {
                 r_bank_forks.working_bank()
             };
             let mut last_threshold_failure_slot = 0;
-            // Thread pool to (maybe) replay multiple threads in parallel
-            let replay_mode = if replay_forks_threads.get() == 1 {
-                ForkReplayMode::Serial
-            } else {
-                let pool = rayon::ThreadPoolBuilder::new()
-                    .num_threads(replay_forks_threads.get())
-                    .thread_name(|i| format!("solReplayFork{i:02}"))
-                    .build()
-                    .expect("new rayon threadpool");
-                ForkReplayMode::Parallel(pool)
-            };
             let replay_verification_worker_pool =
                 ReplayVerificationWorkerPool::new(replay_transactions_threads);
 
@@ -946,7 +926,6 @@ impl ReplayStage {
                 ancestor_hashes_replay_update_sender: ancestor_hashes_replay_update_sender.clone(),
                 block_metadata_notifier: block_metadata_notifier.clone(),
                 votor_event_sender: votor_event_sender.clone(),
-                replay_mode,
                 replay_verification_worker_pool,
                 migration_status: migration_status.clone(),
             };
@@ -3909,63 +3888,25 @@ impl ReplayStage {
         replay_timing: &mut ReplayLoopTiming,
         finalization_cert_sender: &Sender<SmallVec<[Certificate; 2]>>,
     ) -> Vec<ReplaySlotFromBlockstore> {
-        match &process_active_banks_context.replay_mode {
-            // Skip the overhead of the threadpool if there is only one bank to play
-            ForkReplayMode::Parallel(fork_thread_pool) if bank_replay_result_trackers.len() > 1 => {
-                let longest_replay_time_us: AtomicU64 = AtomicU64::new(0);
-                // Allow for concurrent replaying of slots from different forks.
-                let replay_result_vec: Vec<ReplaySlotFromBlockstore> =
-                    fork_thread_pool.install(|| {
-                        bank_replay_result_trackers
-                            .into_par_iter()
-                            .map(|bank_replay_result_tracker| {
-                                trace!(
-                                    "Replay active bank: slot {}, thread_idx {}",
-                                    bank_replay_result_tracker.replay_result.bank_slot,
-                                    fork_thread_pool.current_thread_index().unwrap_or_default()
-                                );
-                                let (replay_result, replay_blockstore_us) =
-                                    Self::replay_active_bank(
-                                        my_shred_version,
-                                        process_active_banks_context,
-                                        bank_replay_result_tracker,
-                                        finalization_cert_sender,
-                                    );
-                                if let Some(replay_blockstore_us) = replay_blockstore_us {
-                                    longest_replay_time_us
-                                        .fetch_max(replay_blockstore_us, Ordering::Relaxed);
-                                }
-                                replay_result
-                            })
-                            .collect()
-                    });
-                // Accumulating time across all slots could inflate this number and make it seem like an
-                // overly large amount of time is being spent on blockstore compared to other activities.
-                replay_timing.replay_blockstore_us +=
-                    longest_replay_time_us.load(Ordering::Relaxed);
-
-                replay_result_vec
-            }
-            ForkReplayMode::Serial | ForkReplayMode::Parallel(_) => bank_replay_result_trackers
-                .into_iter()
-                .map(|bank_replay_result_tracker| {
-                    trace!(
-                        "Replay active bank: slot {}",
-                        bank_replay_result_tracker.replay_result.bank_slot
-                    );
-                    let (replay_result, replay_blockstore_us) = Self::replay_active_bank(
-                        my_shred_version,
-                        process_active_banks_context,
-                        bank_replay_result_tracker,
-                        finalization_cert_sender,
-                    );
-                    if let Some(replay_blockstore_us) = replay_blockstore_us {
-                        replay_timing.replay_blockstore_us += replay_blockstore_us;
-                    }
-                    replay_result
-                })
-                .collect(),
-        }
+        bank_replay_result_trackers
+            .into_iter()
+            .map(|bank_replay_result_tracker| {
+                trace!(
+                    "Replay active bank: slot {}",
+                    bank_replay_result_tracker.replay_result.bank_slot
+                );
+                let (replay_result, replay_blockstore_us) = Self::replay_active_bank(
+                    my_shred_version,
+                    process_active_banks_context,
+                    bank_replay_result_tracker,
+                    finalization_cert_sender,
+                );
+                if let Some(replay_blockstore_us) = replay_blockstore_us {
+                    replay_timing.replay_blockstore_us += replay_blockstore_us;
+                }
+                replay_result
+            })
+            .collect()
     }
 
     fn complete_scheduler_replay(

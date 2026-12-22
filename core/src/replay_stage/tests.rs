@@ -175,7 +175,6 @@ impl ProcessActiveBanksContext {
             ancestor_hashes_replay_update_sender,
             block_metadata_notifier: None,
             votor_event_sender,
-            replay_mode: ForkReplayMode::Serial,
             replay_verification_worker_pool,
             migration_status,
         }
