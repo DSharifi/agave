@@ -10,7 +10,6 @@ use {
         leader_schedule_cache::LeaderScheduleCache,
         use_snapshot_archives_at_startup::UseSnapshotArchivesAtStartup,
     },
-    ExecuteTimingType::{NumExecuteBatches, TotalBatchesLen},
     agave_votor_messages::{
         certificate::Certificate, consensus_message::BlockId, migration::MigrationStatus,
     },
@@ -56,15 +55,12 @@ use {
         },
         vote_sender_types::{ReplayVoteMessage, ReplayVoteSender},
     },
-    solana_svm_timings::{ExecuteTimingType, ExecuteTimings, report_execute_timings},
     solana_transaction_error::TransactionError,
     solana_vote::vote_account::VoteAccountsHashMap,
     std::{
         cmp,
         collections::{HashMap, HashSet},
         mem,
-        num::Saturating,
-        ops::Index,
         path::PathBuf,
         result,
         sync::{Arc, RwLock, atomic::AtomicBool},
@@ -114,28 +110,6 @@ fn transaction_hash_verify_thread_pool() -> &'static ThreadPool {
             .build()
             .expect("new transaction hash verify rayon threadpool")
     })
-}
-
-#[derive(Default)]
-pub struct ExecuteBatchesInternalMetrics {
-    execution_timings_per_thread: HashMap<usize, ThreadExecuteTimings>,
-    total_batches_len: u64,
-    execute_batches_us: u64,
-}
-
-impl ExecuteBatchesInternalMetrics {
-    pub fn new_with_timings_from_all_threads(execute_timings: ExecuteTimings) -> Self {
-        const DUMMY_THREAD_INDEX: usize = 999;
-        let mut new = Self::default();
-        new.execution_timings_per_thread.insert(
-            DUMMY_THREAD_INDEX,
-            ThreadExecuteTimings {
-                execute_timings,
-                ..ThreadExecuteTimings::default()
-            },
-        );
-        new
-    }
 }
 
 /// Process an ordered list of entries and wait for their completed execution.
@@ -506,7 +480,6 @@ pub fn process_blockstore_from_root(
         info!("ledger holds data through slot {highest_slot}");
     }
 
-    let mut timing = ExecuteTimings::default();
     let (num_slots_processed, num_new_roots_found) = if let Some(start_slot_meta) = blockstore
         .meta(start_slot)
         .unwrap_or_else(|_| panic!("Failed to get meta for slot {start_slot}"))
@@ -521,7 +494,6 @@ pub fn process_blockstore_from_root(
             opts,
             transaction_status_sender,
             entry_notification_sender,
-            &mut timing,
             snapshot_controller,
         )?
     } else {
@@ -546,7 +518,6 @@ pub fn process_blockstore_from_root(
         ("forks", bank_forks.read().unwrap().banks().len(), i64),
     );
 
-    info!("ledger processing timing: {timing:?}");
     {
         let bank_forks = bank_forks.read().unwrap();
         let mut bank_slots = bank_forks.banks().keys().copied().collect::<Vec<_>>();
@@ -638,10 +609,8 @@ fn confirm_full_slot(
     progress: &mut ConfirmationProgress,
     entry_notification_sender: Option<&EntryNotifierSender>,
     replay_vote_sender: Option<&ReplayVoteSender>,
-    timing: &mut ExecuteTimings,
     migration_status: &MigrationStatus,
 ) -> result::Result<(), BlockstoreProcessorError> {
-    let mut confirmation_timing = ConfirmationTiming::default();
     let skip_verification = !opts.run_verification;
     let slot = bank.slot();
     let bank_id = bank.bank_id();
@@ -659,7 +628,7 @@ fn confirm_full_slot(
         bank,
         shred_version,
         block_verification_sessions,
-        &mut confirmation_timing,
+        &mut ConfirmationTiming::default(),
         progress,
         skip_verification,
         entry_notification_sender,
@@ -669,8 +638,6 @@ fn confirm_full_slot(
     block_verification_sessions.notify_all_entries_submitted(bank_id)?;
     let outcome = block_verification_sessions.wait_for_outcome(bank_id)?;
     complete_slot(bank, progress, outcome, &migration_status.my_pubkey(), None)?;
-
-    timing.accumulate(&confirmation_timing.batch_execute.totals);
 
     if !bank.is_complete() {
         return Err(BlockstoreProcessorError::InvalidBlock(
@@ -689,27 +656,13 @@ pub struct ConfirmationTiming {
     /// slot is complete.
     pub started: Instant,
 
-    /// Wall clock time used by the slot confirmation code, including PoH/signature verification,
-    /// and replay.  As replay can run in parallel with the verification, this value can not be
-    /// recovered from the `replay_elapsed` and or `{poh,transaction}_verify_elapsed`.  This
-    /// includes failed cases, when `confirm_slot_entries` exist with an error.  In microseconds.
-    /// When unified scheduler is enabled, replay excludes the transaction execution, only
-    /// accounting for task creation and submission to the scheduler.
+    /// Wall clock time used by the slot confirmation code, excluding the verification and
+    /// execution done by the block verification stage.  This includes failed cases, when
+    /// `confirm_slot_entries` exist with an error.  In microseconds.
     pub confirmation_elapsed: u64,
 
-    /// Wall clock time used by the entry replay code.  Does not include the PoH or the transaction
-    /// signature/precompiles verification, but can overlap with the PoH and signature verification.
-    /// In microseconds.
-    /// When unified scheduler is enabled, replay excludes the transaction execution, only
-    /// accounting for task creation and submission to the scheduler.
+    /// Wall clock time used to register the ticks of the slot.  In microseconds.
     pub replay_elapsed: u64,
-
-    /// Wall clock times, used for the PoH verification of entries.  In microseconds.
-    pub poh_verify_elapsed: u64,
-
-    /// Wall clock time, used for the signature verification as well as precompiles verification.
-    /// In microseconds.
-    pub transaction_verify_elapsed: u64,
 
     /// Wall clock time spent loading data sets (and entries) from the blockstore.  This does not
     /// include the case when the blockstore load failed.  In microseconds.
@@ -718,9 +671,6 @@ pub struct ConfirmationTiming {
     /// Same as `fetch_elapsed` above, but for the case when the blockstore load fails.  In
     /// microseconds.
     pub fetch_fail_elapsed: u64,
-
-    /// `batch_execute()` measurements.
-    pub batch_execute: BatchExecutionTiming,
 
     /// Number of times this slot was switched from an alternate location.
     pub num_bank_switches: u64,
@@ -732,108 +682,10 @@ impl Default for ConfirmationTiming {
             started: Instant::now(),
             confirmation_elapsed: 0,
             replay_elapsed: 0,
-            poh_verify_elapsed: 0,
-            transaction_verify_elapsed: 0,
             fetch_elapsed: 0,
             fetch_fail_elapsed: 0,
-            batch_execute: BatchExecutionTiming::default(),
             num_bank_switches: 0,
         }
-    }
-}
-
-/// Measures times related to transaction execution in a slot.
-#[derive(Debug, Default)]
-pub struct BatchExecutionTiming {
-    /// Time used by transaction execution.  Accumulated across multiple threads that are running
-    /// `execute_batch()`.
-    pub totals: ExecuteTimings,
-
-    /// Wall clock time used by the transaction execution part of pipeline.
-    /// [`ConfirmationTiming::replay_elapsed`] includes this time.  In microseconds.
-    wall_clock_us: Saturating<u64>,
-
-    /// Time used to execute transactions, via `execute_batch()`, in the thread that consumed the
-    /// most time (in terms of total_thread_us) among rayon threads. Note that the slowest thread
-    /// is determined each time a given group of batches is newly processed. So, this is a coarse
-    /// approximation of wall-time single-threaded linearized metrics, discarding all metrics other
-    /// than the arbitrary set of batches mixed with various transactions, which replayed slowest
-    /// as a whole for each rayon processing session.
-    ///
-    /// When unified scheduler is enabled, this field isn't maintained, because it's not batched at
-    /// all.
-    slowest_thread: ThreadExecuteTimings,
-}
-
-impl BatchExecutionTiming {
-    pub fn accumulate(
-        &mut self,
-        new_batch: ExecuteBatchesInternalMetrics,
-        is_unified_scheduler_enabled: bool,
-    ) {
-        let Self {
-            totals,
-            wall_clock_us,
-            slowest_thread,
-        } = self;
-
-        // These metric fields aren't applicable for the unified scheduler
-        if !is_unified_scheduler_enabled {
-            *wall_clock_us += new_batch.execute_batches_us;
-
-            totals.saturating_add_in_place(TotalBatchesLen, new_batch.total_batches_len);
-            totals.saturating_add_in_place(NumExecuteBatches, 1);
-        }
-
-        for thread_times in new_batch.execution_timings_per_thread.values() {
-            totals.accumulate(&thread_times.execute_timings);
-        }
-
-        // This whole metric (replay-slot-end-to-end-stats) isn't applicable for the unified
-        // scheduler.
-        if !is_unified_scheduler_enabled {
-            let slowest = new_batch
-                .execution_timings_per_thread
-                .values()
-                .max_by_key(|thread_times| thread_times.total_thread_us);
-
-            if let Some(slowest) = slowest {
-                slowest_thread.accumulate(slowest);
-                slowest_thread
-                    .execute_timings
-                    .saturating_add_in_place(NumExecuteBatches, 1);
-            };
-        }
-    }
-}
-
-#[derive(Debug, Default)]
-pub struct ThreadExecuteTimings {
-    pub total_thread_us: Saturating<u64>,
-    pub total_transactions_executed: Saturating<u64>,
-    pub execute_timings: ExecuteTimings,
-}
-
-impl ThreadExecuteTimings {
-    pub fn report_stats(&self, slot: Slot) {
-        lazy! {
-            datapoint_info!(
-                "replay-slot-end-to-end-stats",
-                ("slot", slot as i64, i64),
-                ("total_thread_us", self.total_thread_us.0 as i64, i64),
-                ("total_transactions_executed", self.total_transactions_executed.0 as i64, i64),
-                // Everything inside the `eager!` block will be eagerly expanded before
-                // evaluation of the rest of the surrounding macro.
-                // Pass false because this code-path is never touched by unified scheduler.
-                eager!{report_execute_timings!(self.execute_timings, false)}
-            );
-        };
-    }
-
-    pub fn accumulate(&mut self, other: &ThreadExecuteTimings) {
-        self.execute_timings.accumulate(&other.execute_timings);
-        self.total_thread_us += other.total_thread_us;
-        self.total_transactions_executed += other.total_transactions_executed;
     }
 }
 
@@ -859,123 +711,33 @@ impl ReplaySlotStats {
         num_entries: usize,
         num_shreds: u64,
         bank_complete_time_us: u64,
-        is_unified_scheduler_enabled: bool,
     ) {
-        let confirmation_elapsed = if is_unified_scheduler_enabled {
-            "confirmation_without_replay_us"
-        } else {
-            "confirmation_time_us"
-        };
-        let replay_elapsed = if is_unified_scheduler_enabled {
-            "task_submission_us"
-        } else {
-            "replay_time"
-        };
-        let execute_batches_us = if is_unified_scheduler_enabled {
-            None
-        } else {
-            Some(self.batch_execute.wall_clock_us.0 as i64)
-        };
-
-        lazy! {
-            datapoint_info!(
-                "replay-slot-stats",
-                ("slot", slot as i64, i64),
-                ("fetch_entries_time", self.fetch_elapsed as i64, i64),
-                (
-                    "fetch_entries_fail_time",
-                    self.fetch_fail_elapsed as i64,
-                    i64
-                ),
-                (
-                    "entry_poh_verification_time",
-                    self.poh_verify_elapsed as i64,
-                    i64
-                ),
-                (
-                    "entry_transaction_verification_time",
-                    self.transaction_verify_elapsed as i64,
-                    i64
-                ),
-                (confirmation_elapsed, self.confirmation_elapsed as i64, i64),
-                (replay_elapsed, self.replay_elapsed as i64, i64),
-                ("execute_batches_us", execute_batches_us, Option<i64>),
-                ("num_bank_switches", self.num_bank_switches as i64, i64),
-                (
-                    "replay_total_elapsed",
-                    self.started.elapsed().as_micros() as i64,
-                    i64
-                ),
-                ("bank_complete_time_us", bank_complete_time_us, i64),
-                ("total_transactions", num_txs as i64, i64),
-                ("total_entries", num_entries as i64, i64),
-                ("total_shreds", num_shreds as i64, i64),
-                // Everything inside the `eager!` block will be eagerly expanded before
-                // evaluation of the rest of the surrounding macro.
-                eager!{report_execute_timings!(self.batch_execute.totals, is_unified_scheduler_enabled)}
-            );
-        };
-
-        // Skip reporting replay-slot-end-to-end-stats entirely if unified scheduler is enabled,
-        // because the whole metrics itself is only meaningful for rayon-based worker threads.
-        //
-        // See slowest_thread doc comment for details.
-        if !is_unified_scheduler_enabled {
-            self.batch_execute.slowest_thread.report_stats(slot);
-        }
-
-        // per_program_timings datapoints are only reported at the trace level, and all preparations
-        // required to generate them can only occur when trace level is enabled.
-        if log::log_enabled!(log::Level::Trace) {
-            let mut per_pubkey_timings: Vec<_> = self
-                .batch_execute
-                .totals
-                .details
-                .per_program_timings
-                .iter()
-                .collect();
-            per_pubkey_timings.sort_by_key(|b| cmp::Reverse(b.1.accumulated_us));
-            let (total_us, total_units, total_count, total_errored_units, total_errored_count) =
-                per_pubkey_timings.iter().fold(
-                    (0, 0, 0, 0, 0),
-                    |(sum_us, sum_units, sum_count, sum_errored_units, sum_errored_count), a| {
-                        (
-                            sum_us + a.1.accumulated_us.0,
-                            sum_units + a.1.accumulated_units.0,
-                            sum_count + a.1.count.0,
-                            sum_errored_units + a.1.total_errored_units.0,
-                            sum_errored_count + a.1.errored_txs_compute_consumed.len(),
-                        )
-                    },
-                );
-
-            for (pubkey, time) in per_pubkey_timings.iter().take(5) {
-                datapoint_trace!(
-                    "per_program_timings",
-                    ("slot", slot as i64, i64),
-                    ("pubkey", pubkey.to_string(), String),
-                    ("execute_us", time.accumulated_us.0, i64),
-                    ("accumulated_units", time.accumulated_units.0, i64),
-                    ("errored_units", time.total_errored_units.0, i64),
-                    ("count", time.count.0, i64),
-                    (
-                        "errored_count",
-                        time.errored_txs_compute_consumed.len(),
-                        i64
-                    ),
-                );
-            }
-            datapoint_info!(
-                "per_program_timings",
-                ("slot", slot as i64, i64),
-                ("pubkey", "all", String),
-                ("execute_us", total_us, i64),
-                ("accumulated_units", total_units, i64),
-                ("count", total_count, i64),
-                ("errored_units", total_errored_units, i64),
-                ("errored_count", total_errored_count, i64)
-            );
-        }
+        datapoint_info!(
+            "replay-slot-stats",
+            ("slot", slot as i64, i64),
+            ("fetch_entries_time", self.fetch_elapsed as i64, i64),
+            (
+                "fetch_entries_fail_time",
+                self.fetch_fail_elapsed as i64,
+                i64
+            ),
+            (
+                "confirmation_without_replay_us",
+                self.confirmation_elapsed as i64,
+                i64
+            ),
+            ("task_submission_us", self.replay_elapsed as i64, i64),
+            ("num_bank_switches", self.num_bank_switches as i64, i64),
+            (
+                "replay_total_elapsed",
+                self.started.elapsed().as_micros() as i64,
+                i64
+            ),
+            ("bank_complete_time_us", bank_complete_time_us, i64),
+            ("total_transactions", num_txs as i64, i64),
+            ("total_entries", num_entries as i64, i64),
+            ("total_shreds", num_shreds as i64, i64),
+        );
     }
 }
 
@@ -1605,7 +1367,6 @@ fn load_frozen_forks(
     opts: &ProcessOptions,
     transaction_status_sender: Option<&TransactionStatusSender>,
     entry_notification_sender: Option<&EntryNotifierSender>,
-    timing: &mut ExecuteTimings,
     snapshot_controller: Option<&SnapshotController>,
 ) -> result::Result<(u64, usize), BlockstoreProcessorError> {
     let migration_status = bank_forks.read().unwrap().migration_status();
@@ -1650,9 +1411,7 @@ fn load_frozen_forks(
         let mut process_single_slot_us = 0;
         let mut voting_us = 0;
 
-        while !pending_slots.is_empty() {
-            timing.details.per_program_timings.clear();
-            let (meta, bank, last_entry_hash) = pending_slots.pop().unwrap();
+        while let Some((meta, bank, last_entry_hash)) = pending_slots.pop() {
             let slot = bank.slot();
             if last_status_report.elapsed() > STATUS_REPORT_INTERVAL {
                 let secs = last_status_report.elapsed().as_secs() as f32;
@@ -1700,7 +1459,6 @@ fn load_frozen_forks(
                 transaction_status_sender,
                 entry_notification_sender,
                 None,
-                timing,
                 &migration_status,
             ) {
                 if matches!(
@@ -2014,7 +1772,6 @@ pub fn process_single_slot(
     transaction_status_sender: Option<&TransactionStatusSender>,
     entry_notification_sender: Option<&EntryNotifierSender>,
     replay_vote_sender: Option<&ReplayVoteSender>,
-    timing: &mut ExecuteTimings,
     migration_status: &MigrationStatus,
 ) -> result::Result<(), BlockstoreProcessorError> {
     let slot = bank.slot();
@@ -2048,7 +1805,6 @@ pub fn process_single_slot(
         progress,
         entry_notification_sender,
         replay_vote_sender,
-        timing,
         migration_status,
     )
     .map_err(|err| {
@@ -2186,6 +1942,7 @@ pub mod tests {
         },
         solana_shred_version::compute_shred_version,
         solana_signer::Signer,
+        solana_svm_timings::ExecuteTimings,
         solana_system_interface::error::SystemError,
         solana_system_transaction as system_transaction,
         solana_transaction::Transaction,
@@ -4118,7 +3875,6 @@ pub mod tests {
             &mut ConfirmationProgress::new(bank0_last_blockhash),
             None,
             None,
-            &mut ExecuteTimings::default(),
             &MigrationStatus::default(),
         )
         .unwrap();
@@ -5172,7 +4928,6 @@ pub mod tests {
             &mut ConfirmationProgress::new(genesis_config.hash()),
             None,
             None,
-            &mut ExecuteTimings::default(),
             &MigrationStatus::post_migration_status(),
         )
         .unwrap();
@@ -5207,7 +4962,6 @@ pub mod tests {
                 &mut ConfirmationProgress::new(genesis_config.hash()),
                 None,
                 None,
-                &mut ExecuteTimings::default(),
                 &MigrationStatus::post_migration_status(),
             ),
             Err(BlockstoreProcessorError::BlockComponentProcessor(
@@ -5251,7 +5005,6 @@ pub mod tests {
                 None,
                 None,
                 None,
-                &mut ExecuteTimings::default(),
                 &MigrationStatus::post_migration_status(),
             ),
             Err(BlockstoreProcessorError::BlockVerificationStageShutdown)

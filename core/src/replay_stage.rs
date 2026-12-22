@@ -4062,12 +4062,6 @@ impl ReplayStage {
 
                 let r_replay_stats = bank_progress.replay_stats.read().unwrap();
                 let r_replay_progress = bank_progress.replay_progress.read().unwrap();
-                debug!(
-                    "bank {} has completed replay from blockstore, contribute to update cost with \
-                     {:?}",
-                    bank.slot(),
-                    r_replay_stats.batch_execute.totals
-                );
                 new_frozen_slots.push(bank.slot());
                 if process_active_banks_context
                     .migration_status
@@ -4245,7 +4239,6 @@ impl ReplayStage {
                     r_replay_progress.num_entries,
                     r_replay_progress.num_shreds,
                     bank_complete_time.as_us(),
-                    true,
                 );
             } else {
                 trace!(
