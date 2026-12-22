@@ -7,7 +7,7 @@
 //!          │
 //!          │ Ok(session)
 //!          ▼
-//!   ┌─────────────┐  submit_entry(entry)
+//!   ┌─────────────┐  submit_entry(entry) | submit_footer_certificate(certificate)
 //!   │   Started   │◄─────────┐
 //!   │             │──────────┘
 //!   │             │── VerificationFailed ──────────────────────────►┐
@@ -31,9 +31,10 @@
 //!   Outcome, sent once per block on BlockVerificationStage::scheduler_message_receiver()
 //!   as BlockVerificationToReplayMessage { slot, bank_id, verification_status }:
 //!     Verified            ──► all entries submitted and verified, and their transactions
-//!                             executed
-//!     VerificationFailed  ──► an entry failed verification, possibly before all entries were
-//!                             submitted. Entries submitted afterwards are ignored
+//!                             executed. Carries the verified footer certificates
+//!     VerificationFailed  ──► an entry or footer certificate failed verification, possibly before
+//!                             all entries were submitted. Entries and footer certificates
+//!                             submitted afterwards are ignored
 //!     Aborted             ──► aborted before verification finished
 //!     BankNotFound        ──► the bank of the block was not in bank forks when its transactions
 //!                             were being processed
@@ -50,7 +51,7 @@ use {
             BlockVerificationToReplayMessage,
             replay_to_scheduler::{
                 AbortMessage, AllEntriesSubmittedMessage, BeginMessage, EntryMessage,
-                ReplayToBlockVerificationMessage,
+                FooterCertificateMessage, ReplayToBlockVerificationMessage,
             },
         },
         scheduler::SchedulerExitReason,
@@ -61,6 +62,7 @@ use {
     solana_clock::Slot,
     solana_entry::entry::EntryView,
     solana_hash::Hash,
+    solana_runtime::block_component_processor::footer::UnverifiedFooterCertificate,
     std::{marker::PhantomData, thread::JoinHandle},
 };
 
@@ -249,6 +251,24 @@ impl BlockVerificationSession<Started> {
             bank_id: self.bank_id,
             entry_view,
         }))
+    }
+
+    /// Submits a certificate of the block's footer to be verified.
+    ///
+    /// Once the block failed verification, its footer certificates are ignored.
+    pub fn submit_footer_certificate(
+        &self,
+        shred_version: u16,
+        certificate: UnverifiedFooterCertificate,
+    ) -> Result<(), SchedulerShutdownError> {
+        let message = FooterCertificateMessage {
+            bank_id: self.bank_id,
+            shred_version,
+            certificate,
+        };
+        self.send(ReplayToBlockVerificationMessage::FooterCertificate(
+            Box::new(message),
+        ))
     }
 
     /// Tells the scheduler that every entry of the block has been submitted.

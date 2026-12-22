@@ -2,10 +2,10 @@ use {
     crate::helpers::{
         BOGUS_HASH, NUM_HASHES_PER_ENTRY, PARENT_BANK_LAST_ENTRY_HASH, PAYER_LAMPORTS,
         RECV_TIMEOUT, SLOT, TEST_SCHEDULER_CONFIG, TestBank, recv_outcome, sign, submit_entries,
-        transfer,
+        transfer, verified,
     },
     block_verification_stage::{
-        SchedulerConfig, TransactionExecutionContext,
+        MAX_TRANSACTION_EXECUTION_WORKERS, SchedulerConfig, TransactionExecutionContext,
         messages::{
             BlockVerificationOutcome, BlockVerificationToReplayMessage, VerificationFailureReason,
         },
@@ -32,6 +32,7 @@ use {
     solana_message::{AccountMeta, AddressLookupTableAccount, VersionedMessage, v0, v1},
     solana_pubkey::Pubkey,
     solana_runtime::{
+        block_component_processor::footer::VerifiedFooterCertificates,
         prioritization_fee_cache::PrioritizationFeeCache,
         transaction_execution::{TransactionStatusMessage, TransactionStatusSender},
     },
@@ -81,7 +82,7 @@ fn block_with_no_entries_notifying_that_all_entries_are_submitted_passes_verific
         BlockVerificationToReplayMessage {
             slot: SLOT,
             bank_id: BANK_ID,
-            verification_status: BlockVerificationOutcome::Verified,
+            verification_status: verified(),
         }
     );
 
@@ -164,7 +165,7 @@ fn aborting_block_before_all_entries_submitted_sends_aborted_and_releases_bank_i
         BlockVerificationToReplayMessage {
             slot: SLOT,
             bank_id: BANK_ID,
-            verification_status: BlockVerificationOutcome::Verified,
+            verification_status: verified(),
         }
     );
 
@@ -201,7 +202,7 @@ fn aborting_block_after_it_completed_is_ignored() {
         BlockVerificationToReplayMessage {
             slot: SLOT,
             bank_id: BANK_ID,
-            verification_status: BlockVerificationOutcome::Verified,
+            verification_status: verified(),
         }
     );
 
@@ -220,7 +221,7 @@ fn aborting_block_after_it_completed_is_ignored() {
         BlockVerificationToReplayMessage {
             slot: SLOT,
             bank_id: BANK_ID,
-            verification_status: BlockVerificationOutcome::Verified,
+            verification_status: verified(),
         }
     );
 
@@ -265,7 +266,7 @@ fn outcomes_of_concurrent_blocks_are_sent_in_completion_order() {
         BlockVerificationToReplayMessage {
             slot: SECOND_SLOT,
             bank_id: SECOND_BANK_ID,
-            verification_status: BlockVerificationOutcome::Verified,
+            verification_status: verified(),
         }
     );
     assert_eq!(
@@ -296,7 +297,7 @@ fn outcomes_of_concurrent_blocks_are_sent_in_completion_order() {
         BlockVerificationToReplayMessage {
             slot: THIRD_SLOT,
             bank_id: THIRD_BANK_ID,
-            verification_status: BlockVerificationOutcome::Verified,
+            verification_status: verified(),
         }
     );
 
@@ -398,7 +399,44 @@ fn block_with_valid_entries_passes_verification(num_signatures: u8) {
         BlockVerificationToReplayMessage {
             slot: SLOT,
             bank_id: BANK_ID,
-            verification_status: BlockVerificationOutcome::Verified,
+            verification_status: verified(),
+        }
+    );
+
+    shutdown_flag.store(true, Ordering::Relaxed);
+    assert_matches!(stage.join(), Ok(()));
+}
+
+#[test]
+fn block_passes_verification_with_the_most_transaction_execution_workers() {
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let test_bank = TestBank::new();
+    let stage = run_scheduler(
+        SchedulerConfig {
+            num_transaction_execution_workers: MAX_TRANSACTION_EXECUTION_WORKERS,
+            ..TEST_SCHEDULER_CONFIG
+        },
+        shutdown_flag.clone(),
+        test_bank.bank_forks(),
+        TransactionExecutionContext::default(),
+    );
+
+    let session: BlockVerificationSession<Started> = stage
+        .begin_block(BANK_ID, SLOT, PARENT_BANK_LAST_ENTRY_HASH)
+        .unwrap();
+    submit_entries(
+        &session,
+        test_bank.entry_views_for_chain(PARENT_BANK_LAST_ENTRY_HASH, 10, 1),
+    );
+    let _session: BlockVerificationSession<AllEntriesSubmitted> =
+        session.notify_all_entries_submitted().unwrap();
+
+    assert_eq!(
+        recv_outcome(&stage),
+        BlockVerificationToReplayMessage {
+            slot: SLOT,
+            bank_id: BANK_ID,
+            verification_status: verified(),
         }
     );
 
@@ -455,7 +493,7 @@ fn transactions_execute_in_block_order_and_are_committed_to_the_bank() {
         BlockVerificationToReplayMessage {
             slot: SLOT,
             bank_id: BANK_ID,
-            verification_status: BlockVerificationOutcome::Verified,
+            verification_status: verified(),
         }
     );
 
@@ -561,7 +599,7 @@ fn block_with_invalid_entry_fails_verification_before_all_entries_are_submitted(
         BlockVerificationToReplayMessage {
             slot: NEXT_SLOT,
             bank_id: NEXT_BANK_ID,
-            verification_status: BlockVerificationOutcome::Verified,
+            verification_status: verified(),
         }
     );
 
@@ -812,7 +850,7 @@ fn block_with_invalid_transaction_message_fails_verification(
     assert_matches!(stage.join(), Ok(()));
 }
 
-#[test_case(DEFAULT_TX_ACCOUNT_LOCKS, BlockVerificationOutcome::Verified; "at_limit")]
+#[test_case(DEFAULT_TX_ACCOUNT_LOCKS, verified(); "at_limit")]
 #[test_case(
     DEFAULT_TX_ACCOUNT_LOCKS + 1,
     BlockVerificationOutcome::VerificationFailed(VerificationFailureReason::InvalidTransaction(
@@ -1062,7 +1100,7 @@ fn block_with_v0_transaction_loading_an_account_twice_fails_verification(
     assert_matches!(stage.join(), Ok(()));
 }
 
-#[test_case(MAX_V1_ACCOUNTS, BlockVerificationOutcome::Verified; "max_accounts")]
+#[test_case(MAX_V1_ACCOUNTS, verified(); "max_accounts")]
 #[test_case(
     MAX_V1_ACCOUNTS + 1,
     BlockVerificationOutcome::VerificationFailed(VerificationFailureReason::InvalidTransaction(
@@ -1120,6 +1158,91 @@ fn block_with_v1_transaction_passes_verification_only_up_to_max_accounts(
             slot: SLOT,
             bank_id: BANK_ID,
             verification_status: expected_verification_status,
+        }
+    );
+
+    shutdown_flag.store(true, Ordering::Relaxed);
+    assert_matches!(stage.join(), Ok(()));
+}
+
+#[test]
+fn block_with_valid_footer_certificate_passes_verification_with_the_certificate() {
+    const SHRED_VERSION: u16 = 1;
+
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let test_bank = TestBank::new();
+    let stage = run_scheduler(
+        TEST_SCHEDULER_CONFIG,
+        shutdown_flag.clone(),
+        test_bank.bank_forks(),
+        TransactionExecutionContext::default(),
+    );
+    let certificate = test_bank.finalization_certificate(SHRED_VERSION);
+    let mut verified_certificates = VerifiedFooterCertificates::default();
+    verified_certificates.insert(
+        certificate
+            .clone()
+            .verify(&test_bank.bank(), SHRED_VERSION)
+            .unwrap(),
+    );
+
+    let session: BlockVerificationSession<Started> = stage
+        .begin_block(BANK_ID, SLOT, PARENT_BANK_LAST_ENTRY_HASH)
+        .unwrap();
+    session
+        .submit_footer_certificate(SHRED_VERSION, certificate)
+        .unwrap();
+    let _session: BlockVerificationSession<AllEntriesSubmitted> =
+        session.notify_all_entries_submitted().unwrap();
+
+    assert_ne!(verified_certificates, VerifiedFooterCertificates::default());
+    assert_eq!(
+        recv_outcome(&stage),
+        BlockVerificationToReplayMessage {
+            slot: SLOT,
+            bank_id: BANK_ID,
+            verification_status: BlockVerificationOutcome::Verified(verified_certificates),
+        }
+    );
+
+    shutdown_flag.store(true, Ordering::Relaxed);
+    assert_matches!(stage.join(), Ok(()));
+}
+
+#[test]
+fn block_with_footer_certificate_of_another_shred_version_fails_verification() {
+    const SHRED_VERSION: u16 = 1;
+    const OTHER_SHRED_VERSION: u16 = 2;
+
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let test_bank = TestBank::new();
+    let stage = run_scheduler(
+        TEST_SCHEDULER_CONFIG,
+        shutdown_flag.clone(),
+        test_bank.bank_forks(),
+        TransactionExecutionContext::default(),
+    );
+    let certificate = test_bank.finalization_certificate(OTHER_SHRED_VERSION);
+    let error = certificate
+        .clone()
+        .verify(&test_bank.bank(), SHRED_VERSION)
+        .unwrap_err();
+
+    let session: BlockVerificationSession<Started> = stage
+        .begin_block(BANK_ID, SLOT, PARENT_BANK_LAST_ENTRY_HASH)
+        .unwrap();
+    session
+        .submit_footer_certificate(SHRED_VERSION, certificate)
+        .unwrap();
+
+    assert_eq!(
+        recv_outcome(&stage),
+        BlockVerificationToReplayMessage {
+            slot: SLOT,
+            bank_id: BANK_ID,
+            verification_status: BlockVerificationOutcome::VerificationFailed(
+                VerificationFailureReason::InvalidFooterCertificate(error)
+            ),
         }
     );
 
@@ -1215,7 +1338,7 @@ fn block_with_transaction_failing_but_committed_passes_verification() {
         BlockVerificationToReplayMessage {
             slot: SLOT,
             bank_id: BANK_ID,
-            verification_status: BlockVerificationOutcome::Verified,
+            verification_status: verified(),
         }
     );
     assert_matches!(
@@ -1386,7 +1509,7 @@ fn block_with_an_entry_larger_than_the_request_queues_passes_verification() {
         BlockVerificationToReplayMessage {
             slot: SLOT,
             bank_id: BANK_ID,
-            verification_status: BlockVerificationOutcome::Verified,
+            verification_status: verified(),
         }
     );
 
@@ -1453,7 +1576,7 @@ fn executed_transactions_are_reported_to_status_sender_and_prioritization_fee_ca
         BlockVerificationToReplayMessage {
             slot: SLOT,
             bank_id: BANK_ID,
-            verification_status: BlockVerificationOutcome::Verified,
+            verification_status: verified(),
         }
     );
 
@@ -1540,7 +1663,7 @@ fn reported_log_messages_are_truncated_beyond_bytes_limit(
         BlockVerificationToReplayMessage {
             slot: SLOT,
             bank_id: BANK_ID,
-            verification_status: BlockVerificationOutcome::Verified,
+            verification_status: verified(),
         }
     );
 

@@ -1,9 +1,16 @@
 use {
-    agave_transaction_view::transaction_view::UnsanitizedTransactionView, bytes::Bytes,
-    solana_accounts_db::bank_id::BankId, solana_clock::Slot,
-    solana_entry::entry::EntryVerificationData, solana_hash::Hash,
+    agave_transaction_view::transaction_view::UnsanitizedTransactionView,
+    bytes::Bytes,
+    solana_accounts_db::bank_id::BankId,
+    solana_clock::Slot,
+    solana_entry::entry::EntryVerificationData,
+    solana_hash::Hash,
+    solana_runtime::block_component_processor::footer::{
+        FooterCertificateError, UnverifiedFooterCertificate,
+    },
     solana_runtime_transaction::runtime_transaction::ReplayTransaction,
-    solana_svm_timings::ExecuteTimings, solana_transaction_error::TransactionError,
+    solana_svm_timings::ExecuteTimings,
+    solana_transaction_error::TransactionError,
     std::time::Duration,
 };
 
@@ -71,4 +78,17 @@ pub(crate) struct TransactionExecutionResponse {
 pub(crate) enum TransactionExecutionError {
     BankNotFound,
     ExecutionFailed(TransactionError),
+}
+
+#[derive(Debug)]
+pub(crate) struct FooterCertificateVerificationRequest {
+    pub(crate) slot: Slot,
+    pub(crate) shred_version: u16,
+    pub(crate) certificate: UnverifiedFooterCertificate,
+}
+
+#[derive(Debug)]
+pub(crate) enum FooterCertificateVerificationError {
+    BankNotFound,
+    InvalidCertificate(FooterCertificateError),
 }

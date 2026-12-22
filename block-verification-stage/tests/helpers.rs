@@ -1,18 +1,33 @@
 use {
+    agave_bls_cert_verify::cert_verify::test_create_base2_unverified_certificate,
+    agave_votor_messages::{
+        certificate::{CertSignature, CertificateType},
+        consensus_message::Block,
+    },
     block_verification_stage::{
         BlockVerificationStage, SchedulerConfig,
-        messages::BlockVerificationToReplayMessage,
+        messages::{BlockVerificationOutcome, BlockVerificationToReplayMessage},
         stage::{BlockVerificationSession, Started},
     },
     bytes::Bytes,
     solana_account::AccountSharedData,
     solana_accounts_db::bank_id::BankId,
     solana_clock::Slot,
-    solana_entry::entry::{EntryView, entry_views_for_tests, next_entry_mut},
+    solana_entry::{
+        block_component::{BlockFinalizationCert, VotesAggregate},
+        entry::{EntryView, entry_views_for_tests, next_entry_mut},
+    },
     solana_hash::Hash,
     solana_keypair::Keypair,
     solana_leader_schedule::SlotLeader,
-    solana_runtime::{bank::Bank, bank_forks::BankForks, genesis_utils::create_genesis_config},
+    solana_runtime::{
+        bank::Bank,
+        bank_forks::BankForks,
+        block_component_processor::footer::{
+            UnverifiedFooterCertificate, VerifiedFooterCertificates,
+        },
+        genesis_utils::{ValidatorVoteKeypairs, create_genesis_config_with_vote_accounts},
+    },
     solana_signer::Signer,
     solana_system_interface::program as system_program,
     solana_system_transaction as system_transaction,
@@ -37,6 +52,8 @@ pub const TEST_SCHEDULER_CONFIG: SchedulerConfig = SchedulerConfig {
     num_transaction_execution_workers: NonZeroUsize::new(2).unwrap(),
     max_transaction_executions_in_flight_per_worker: NonZeroUsize::new(8).unwrap(),
     max_transactions_scanned_per_dispatch: NonZeroUsize::new(128).unwrap(),
+    num_footer_certificate_workers: NonZeroUsize::new(2).unwrap(),
+    max_footer_certificate_verifications_in_flight: NonZeroUsize::new(2).unwrap(),
 };
 pub const BOGUS_HASH: Hash = Hash::new_from_array([1; _]);
 pub const PARENT_BANK_LAST_ENTRY_HASH: Hash = Hash::new_from_array([2; _]);
@@ -48,18 +65,25 @@ pub const NUM_HASHES_PER_ENTRY: u64 = 1; // alpenglow only allows for 1 hash per
 
 /// The lamports [`TestBank::payer`] has in genesis.
 pub const PAYER_LAMPORTS: u64 = 1_000_000_000;
+const VALIDATOR_STAKE: u64 = 1_000_000_000;
+const FINALIZED_SLOT_IN_GENESIS_EPOCH: Slot = 1;
 
-/// Bank forks with the bank at `SLOT`, and a funded payer and a blockhash for its transactions.
+/// Bank forks with the bank at `SLOT`, a funded payer and a blockhash for its transactions, and the
+/// validator with all the stake.
 pub struct TestBank {
     bank_forks: Arc<RwLock<BankForks>>,
     payer: Keypair,
+    validator: ValidatorVoteKeypairs,
     recent_blockhash: Hash,
 }
 
 impl TestBank {
     pub fn new() -> Self {
         let payer = Keypair::new();
-        let mut genesis_config = create_genesis_config(1).genesis_config;
+        let validator = ValidatorVoteKeypairs::new_rand();
+        let mut genesis_config =
+            create_genesis_config_with_vote_accounts(1, &[&validator], vec![VALIDATOR_STAKE])
+                .genesis_config;
         genesis_config.add_account(
             payer.pubkey(),
             AccountSharedData::new(PAYER_LAMPORTS, 0, &system_program::id()),
@@ -76,6 +100,7 @@ impl TestBank {
         Self {
             bank_forks,
             payer,
+            validator,
             recent_blockhash: bank.last_blockhash(),
         }
     }
@@ -108,6 +133,25 @@ impl TestBank {
             num_signatures,
             self.recent_blockhash,
         )
+    }
+
+    pub fn finalization_certificate(&self, shred_version: u16) -> UnverifiedFooterCertificate {
+        let block = Block::new_unique(FINALIZED_SLOT_IN_GENESIS_EPOCH);
+        let certificate = test_create_base2_unverified_certificate(
+            std::slice::from_ref(&self.validator.bls_keypair),
+            shred_version,
+            CertificateType::FinalizeFast(block),
+            &[0],
+        );
+        UnverifiedFooterCertificate::Finalization(BlockFinalizationCert {
+            slot: block.slot,
+            block_id: block.block_id,
+            final_aggregate: VotesAggregate::from_cert_signature(CertSignature {
+                signature: certificate.signature,
+                bitmap: certificate.bitmap,
+            }),
+            notar_aggregate: None,
+        })
     }
 
     /// Returns a chain of `num_entries` entries following `start_hash`, alternating between ticks
@@ -160,6 +204,10 @@ pub fn transfer(
         &[payer, recipient][..usize::from(num_signatures)],
     );
     transaction
+}
+
+pub fn verified() -> BlockVerificationOutcome {
+    BlockVerificationOutcome::Verified(VerifiedFooterCertificates::default())
 }
 
 pub fn submit_entries(

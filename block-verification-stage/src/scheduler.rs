@@ -5,13 +5,14 @@ use {
             BlockVerificationOutcome, BlockVerificationToReplayMessage, VerificationFailureReason,
             replay_to_scheduler::{
                 AbortMessage, AllEntriesSubmittedMessage, BeginMessage, EntryMessage,
-                ReplayToBlockVerificationMessage,
+                FooterCertificateMessage, ReplayToBlockVerificationMessage,
             },
             worker::{
-                CheckedTransaction, EntryHashVerificationRequest, SignatureVerificationRequest,
-                TransactionCheckError, TransactionCheckRequest, TransactionExecutionError,
-                TransactionExecutionRequest, TransactionExecutionResponse, WorkerRequest,
-                WorkerResponse,
+                CheckedTransaction, EntryHashVerificationRequest,
+                FooterCertificateVerificationError, FooterCertificateVerificationRequest,
+                SignatureVerificationRequest, TransactionCheckError, TransactionCheckRequest,
+                TransactionExecutionError, TransactionExecutionRequest,
+                TransactionExecutionResponse, WorkerRequest, WorkerResponse,
             },
         },
         metrics::BlockVerificationMetrics,
@@ -19,7 +20,7 @@ use {
         utils::ShutdownOnDrop,
         workers::{
             PerWorkerQueues, VerificationQueue, VerificationWorkers, entry_hash_verification,
-            signature_verification, transaction_check,
+            footer_certificate_verification, signature_verification, transaction_check,
             transaction_execution::{self, TransactionExecutionContext},
         },
     },
@@ -31,7 +32,12 @@ use {
     solana_entry::entry::EntryVerificationData,
     solana_hash::Hash,
     solana_pubkey::Pubkey,
-    solana_runtime::bank_forks::BankForks,
+    solana_runtime::{
+        bank_forks::BankForks,
+        block_component_processor::footer::{
+            VerifiedFooterCertificate, VerifiedFooterCertificates,
+        },
+    },
     solana_runtime_transaction::runtime_transaction::ReplayTransaction,
     solana_svm_transaction::svm_message::SVMMessage,
     std::{
@@ -52,6 +58,10 @@ type TransactionCheckQueue =
     VerificationQueue<TransactionCheckRequest, Result<CheckedTransaction, TransactionCheckError>>;
 type TransactionExecutionQueues =
     PerWorkerQueues<TransactionExecutionRequest, TransactionExecutionResponse>;
+type FooterCertificateVerificationQueue = VerificationQueue<
+    FooterCertificateVerificationRequest,
+    Result<VerifiedFooterCertificate, FooterCertificateVerificationError>,
+>;
 
 /// The timeout used on waiting for messages before checking for a timeout
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -72,6 +82,8 @@ pub enum SchedulerExitReason {
     TransactionCheckWorkersExited,
     #[error("every transaction execution worker exited")]
     TransactionExecutionWorkersExited,
+    #[error("every footer certificate verification worker exited")]
+    FooterCertificateVerificationWorkersExited,
 }
 
 impl From<DisconnectedResponseChannel> for SchedulerExitReason {
@@ -88,6 +100,7 @@ pub(super) struct BlockVerificationScheduler {
     signature_verification_queue: SignatureVerificationQueue,
     transaction_check_queue: TransactionCheckQueue,
     transaction_execution_queues: TransactionExecutionQueues,
+    footer_certificate_verification_queue: FooterCertificateVerificationQueue,
 
     shutdown_signal: Arc<AtomicBool>,
     workers_shutdown_signal: ShutdownOnDrop,
@@ -99,6 +112,7 @@ pub(super) struct BlockVerificationScheduler {
     signature_verification_workers: VerificationWorkers,
     transaction_check_workers: VerificationWorkers,
     transaction_execution_workers: VerificationWorkers,
+    footer_certificate_verification_workers: VerificationWorkers,
 
     buffered_replay_response_messages: VecDeque<BlockVerificationToReplayMessage>,
     buffered_signature_verification_requests: VecDeque<WorkerRequest<SignatureVerificationRequest>>,
@@ -137,6 +151,13 @@ impl BlockVerificationScheduler {
             scheduler_config.num_transaction_execution_workers,
             scheduler_config.max_transaction_executions_in_flight_per_worker,
         );
+        let (
+            footer_certificate_verification_queue,
+            footer_certificate_verification_request_consumer,
+            footer_certificate_verification_response_sender,
+        ) = FooterCertificateVerificationQueue::new(
+            scheduler_config.max_footer_certificate_verifications_in_flight,
+        );
 
         let replay_to_block_verification =
             bounded(scheduler_config.replay_to_block_verification_channel_size);
@@ -174,6 +195,23 @@ impl BlockVerificationScheduler {
                 }
             },
         );
+        let footer_certificate_verification_workers = VerificationWorkers::spawn(
+            footer_certificate_verification::THREAD_NAME_PREFIX,
+            workers_shutdown_signal.signal().clone(),
+            scheduler_config.num_footer_certificate_workers,
+            footer_certificate_verification_request_consumer,
+            footer_certificate_verification_response_sender,
+            {
+                let bank_forks = bank_forks.clone();
+                move |bank_id, request| {
+                    footer_certificate_verification::verify_footer_certificate(
+                        &bank_forks,
+                        bank_id,
+                        request,
+                    )
+                }
+            },
+        );
         let transaction_execution_workers = VerificationWorkers::spawn_per_consumer(
             transaction_execution::THREAD_NAME_PREFIX,
             workers_shutdown_signal.signal().clone(),
@@ -196,12 +234,14 @@ impl BlockVerificationScheduler {
             signature_verification_queue,
             transaction_check_queue,
             transaction_execution_queues,
+            footer_certificate_verification_queue,
             shutdown_signal,
             workers_shutdown_signal,
             entry_hash_verification_workers,
             signature_verification_workers,
             transaction_check_workers,
             transaction_execution_workers,
+            footer_certificate_verification_workers,
             scheduler_config.max_transactions_scanned_per_dispatch,
         );
 
@@ -223,12 +263,14 @@ impl BlockVerificationScheduler {
         signature_verification_queue: SignatureVerificationQueue,
         transaction_check_queue: TransactionCheckQueue,
         transaction_execution_queues: TransactionExecutionQueues,
+        footer_certificate_verification_queue: FooterCertificateVerificationQueue,
         shutdown_signal: Arc<AtomicBool>,
         workers_shutdown_signal: ShutdownOnDrop,
         entry_hash_verification_workers: VerificationWorkers,
         signature_verification_workers: VerificationWorkers,
         transaction_check_workers: VerificationWorkers,
         transaction_execution_workers: VerificationWorkers,
+        footer_certificate_verification_workers: VerificationWorkers,
         max_transactions_scanned_per_dispatch: NonZeroUsize,
     ) -> Self {
         Self {
@@ -238,6 +280,7 @@ impl BlockVerificationScheduler {
             signature_verification_queue,
             transaction_check_queue,
             transaction_execution_queues,
+            footer_certificate_verification_queue,
             shutdown_signal,
             workers_shutdown_signal,
             blocks_in_progress: Vec::new(),
@@ -249,6 +292,7 @@ impl BlockVerificationScheduler {
             signature_verification_workers,
             transaction_check_workers,
             transaction_execution_workers,
+            footer_certificate_verification_workers,
         }
     }
 
@@ -287,6 +331,10 @@ impl BlockVerificationScheduler {
                     let response = response.map_err(|_: RecvError| SchedulerExitReason::TransactionExecutionWorkersExited)?;
                     let () = self.handle_transaction_execution_response(response);
                 }
+                recv(self.footer_certificate_verification_queue.response_receiver()) -> response => {
+                    let response = response.map_err(|_: RecvError| SchedulerExitReason::FooterCertificateVerificationWorkersExited)?;
+                    let () = self.handle_footer_certificate_verification_response(response);
+                }
                 recv(replay_message_receiver) -> replay_message => {
                     let replay_message = replay_message.map_err(|_: RecvError| SchedulerExitReason::DisconnectedRequestChannel)?;
                     let () = self.handle_replay_message(replay_message);
@@ -301,10 +349,12 @@ impl BlockVerificationScheduler {
             signature_verification_queue,
             transaction_check_queue,
             transaction_execution_queues,
+            footer_certificate_verification_queue,
             entry_hash_verification_workers,
             signature_verification_workers,
             transaction_check_workers,
             transaction_execution_workers,
+            footer_certificate_verification_workers,
             ..
         } = self;
 
@@ -315,10 +365,12 @@ impl BlockVerificationScheduler {
         drop(signature_verification_queue);
         drop(transaction_check_queue);
         drop(transaction_execution_queues);
+        drop(footer_certificate_verification_queue);
         let () = entry_hash_verification_workers.join_workers();
         let () = signature_verification_workers.join_workers();
         let () = transaction_check_workers.join_workers();
         let () = transaction_execution_workers.join_workers();
+        let () = footer_certificate_verification_workers.join_workers();
 
         Ok(())
     }
@@ -327,6 +379,9 @@ impl BlockVerificationScheduler {
         self.entry_hash_verification_queue.can_send_request()
             && self.signature_verification_queue.can_send_request()
             && self.transaction_check_queue.can_send_request()
+            && self
+                .footer_certificate_verification_queue
+                .can_send_request()
             && self.buffered_signature_verification_requests.is_empty()
             && self.buffered_transaction_check_requests.is_empty()
     }
@@ -354,26 +409,38 @@ impl BlockVerificationScheduler {
     fn try_flush_completed_blocks(&mut self) -> Result<(), DisconnectedResponseChannel> {
         let completed_blocks = self
             .blocks_in_progress
-            .extract_if(.., |state| state.release_outcome().is_some())
-            .map(|state| {
-                let verification_status = state
-                    .release_outcome()
-                    .expect("extract_if only yields states whose release_outcome() is Some");
-                (state, verification_status)
-            });
+            .extract_if(.., |state| state.is_completed());
 
-        for (block_verification_state, verification_status) in completed_blocks {
-            let num_transactions = block_verification_state.transaction_execution_states.len();
-            block_verification_state.metrics.report(
-                block_verification_state.bank_id,
-                block_verification_state.slot,
-                num_transactions,
+        for block_verification_state in completed_blocks {
+            let BlockVerificationState {
+                bank_id,
+                slot,
+                tracking_state,
+                transaction_execution_states,
+                verified_footer_certificates,
+                metrics,
+                ..
+            } = block_verification_state;
+            let verification_status = match tracking_state {
+                BlockTrackingState::InProgress => {
+                    BlockVerificationOutcome::Verified(verified_footer_certificates)
+                }
+                BlockTrackingState::Aborted => BlockVerificationOutcome::Aborted,
+                BlockTrackingState::BankNotFound => BlockVerificationOutcome::BankNotFound,
+                BlockTrackingState::Invalidated(failure_reason) => {
+                    BlockVerificationOutcome::VerificationFailed(failure_reason)
+                }
+            };
+            metrics.report(
+                bank_id,
+                slot,
+                transaction_execution_states.len(),
                 &verification_status,
             );
             self.buffered_replay_response_messages
                 .push_back(BlockVerificationToReplayMessage {
-                    slot: block_verification_state.slot,
-                    bank_id: block_verification_state.bank_id,
+                    slot,
+                    bank_id,
                     verification_status,
                 });
         }
@@ -401,6 +468,9 @@ impl BlockVerificationScheduler {
             }
             ReplayToBlockVerificationMessage::Entry(entry_message) => {
                 self.handle_entry_message(entry_message)
+            }
+            ReplayToBlockVerificationMessage::FooterCertificate(footer_certificate_message) => {
+                self.handle_footer_certificate_message(*footer_certificate_message)
             }
             ReplayToBlockVerificationMessage::AllEntriesSubmitted(
                 all_entries_submitted_message,
@@ -556,6 +626,43 @@ impl BlockVerificationScheduler {
             }
         }
         self.buffered_transaction_check_requests.extend(requests);
+    }
+
+    fn handle_footer_certificate_message(
+        &mut self,
+        FooterCertificateMessage {
+            bank_id,
+            shred_version,
+            certificate,
+        }: FooterCertificateMessage,
+    ) {
+        let Some(block_verification_state) = self
+            .blocks_in_progress
+            .iter_mut()
+            .find(|state| state.bank_id == bank_id)
+        else {
+            return;
+        };
+
+        if block_verification_state.tracking_state != BlockTrackingState::InProgress {
+            return;
+        }
+
+        let progress_tracker = &mut block_verification_state.progress_tracker;
+        progress_tracker.footer_certificate_jobs_pending = progress_tracker
+            .footer_certificate_jobs_pending
+            .checked_add(1)
+            .expect("the jobs pending of a block are bounded by the request queue size");
+
+        self.footer_certificate_verification_queue
+            .send(WorkerRequest {
+                bank_id,
+                request: FooterCertificateVerificationRequest {
+                    slot: block_verification_state.slot,
+                    shred_version,
+                    certificate,
+                },
+            });
     }
 
     fn handle_abort_message(&mut self, AbortMessage { bank_id }: AbortMessage) {
@@ -756,6 +863,54 @@ impl BlockVerificationScheduler {
         self.dispatch_transaction_executions();
     }
 
+    fn handle_footer_certificate_verification_response(
+        &mut self,
+        WorkerResponse {
+            bank_id,
+            elapsed,
+            response: result,
+        }: WorkerResponse<
+            Result<VerifiedFooterCertificate, FooterCertificateVerificationError>,
+        >,
+    ) {
+        self.footer_certificate_verification_queue
+            .complete_request();
+
+        let block_verification_state = self
+            .block_verification_state_mut(bank_id)
+            .expect("a block is only released once none of its requests are in flight");
+
+        let metrics = &mut block_verification_state.metrics;
+        metrics.footer_certificate_verification_time = metrics
+            .footer_certificate_verification_time
+            .saturating_add(elapsed);
+
+        let progress_tracker = &mut block_verification_state.progress_tracker;
+
+        progress_tracker.footer_certificate_jobs_pending = progress_tracker
+            .footer_certificate_jobs_pending
+            .checked_sub(1)
+            .expect("each response for a block answers a request counted as pending when sent");
+
+        if block_verification_state.tracking_state != BlockTrackingState::InProgress {
+            return;
+        }
+
+        match result {
+            Ok(certificate) => block_verification_state
+                .verified_footer_certificates
+                .insert(certificate),
+            Err(FooterCertificateVerificationError::BankNotFound) => {
+                block_verification_state.tracking_state = BlockTrackingState::BankNotFound;
+            }
+            Err(FooterCertificateVerificationError::InvalidCertificate(error)) => {
+                block_verification_state.tracking_state = BlockTrackingState::Invalidated(
+                    VerificationFailureReason::InvalidFooterCertificate(error),
+                );
+            }
+        }
+    }
+
     /// Sends the transactions that are ready for execution to the execution workers with room.
     /// Conflicting transactions of a block execute in block order.
     fn dispatch_transaction_executions(&mut self) {
@@ -905,6 +1060,7 @@ struct BlockVerificationState {
     scan_cursor: usize,
     cached_unschedulable_accounts: UnschedulableAccounts,
     account_locks: ThreadAwareAccountLocks,
+    verified_footer_certificates: VerifiedFooterCertificates,
     metrics: BlockVerificationMetrics,
 }
 
@@ -926,35 +1082,30 @@ impl BlockVerificationState {
             scan_cursor: 0,
             cached_unschedulable_accounts: UnschedulableAccounts::default(),
             account_locks: ThreadAwareAccountLocks::new(num_execution_workers),
+            verified_footer_certificates: VerifiedFooterCertificates::default(),
             metrics: BlockVerificationMetrics::new(),
         }
     }
 
-    /// returns a [`Some`] [`BlockVerificationOutcome`] if the block can be released
-    /// by the scheduler
-    fn release_outcome(&self) -> Option<BlockVerificationOutcome> {
+    fn is_completed(&self) -> bool {
         if self.progress_tracker.has_jobs_pending() {
-            return None;
+            return false;
         }
 
-        match &self.tracking_state {
+        match self.tracking_state {
             BlockTrackingState::InProgress => {
                 let all_transactions_executed =
                     self.num_transactions_sent_in_order == self.transaction_execution_states.len();
-                let verified =
-                    self.progress_tracker.all_entries_are_submitted && all_transactions_executed;
-                verified.then_some(BlockVerificationOutcome::Verified)
+                self.progress_tracker.all_entries_are_submitted && all_transactions_executed
             }
-            BlockTrackingState::Aborted => Some(BlockVerificationOutcome::Aborted),
-            BlockTrackingState::BankNotFound => Some(BlockVerificationOutcome::BankNotFound),
-            BlockTrackingState::Invalidated(failure_reason) => Some(
-                BlockVerificationOutcome::VerificationFailed(failure_reason.clone()),
-            ),
+            BlockTrackingState::Aborted
+            | BlockTrackingState::BankNotFound
+            | BlockTrackingState::Invalidated(_) => true,
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum BlockTrackingState {
     InProgress,
     Aborted,
@@ -1029,6 +1180,7 @@ struct BlockVerificationStatus {
     signature_jobs_pending: usize,
     transaction_check_jobs_pending: usize,
     transaction_execution_jobs_pending: usize,
+    footer_certificate_jobs_pending: usize,
 }
 
 impl BlockVerificationStatus {
@@ -1037,6 +1189,7 @@ impl BlockVerificationStatus {
             || self.signature_jobs_pending > 0
             || self.transaction_check_jobs_pending > 0
             || self.transaction_execution_jobs_pending > 0
+            || self.footer_certificate_jobs_pending > 0
     }
 }
 
@@ -1048,10 +1201,19 @@ mod tests {
         bytes::Bytes,
         crossbeam_channel::TryRecvError,
         shaq::mpmc,
-        solana_entry::entry::{EntryView, entry_views_for_tests, next_entry},
+        solana_entry::{
+            block_component::BlockFinalizationCert,
+            entry::{EntryView, entry_views_for_tests, next_entry},
+        },
         solana_keypair::Keypair,
         solana_message::{AccountMeta, Instruction, Message},
-        solana_runtime::bank::Bank,
+        solana_runtime::{
+            bank::Bank,
+            block_component_processor::footer::{
+                FooterCertificateError, UnverifiedFooterCertificate,
+            },
+            validated_reward_certificate::Error as RewardCertificateError,
+        },
         solana_signer::Signer,
         solana_svm_timings::ExecuteTimings,
         solana_svm_transaction::svm_transaction::SVMStaticTransaction,
@@ -1070,6 +1232,7 @@ mod tests {
     const NUM_TRANSACTION_EXECUTION_WORKERS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
     const TRANSACTION_EXECUTION_QUEUE_SIZE: NonZeroUsize = NonZeroUsize::new(2).unwrap();
     const MAX_TRANSACTIONS_SCANNED_PER_DISPATCH: NonZeroUsize = NonZeroUsize::new(8).unwrap();
+    const FOOTER_CERTIFICATE_VERIFICATION_QUEUE_SIZE: usize = 2;
     const OUTCOME_CHANNEL_SIZE: usize = 64;
 
     /// Flushes the completed blocks after every handler call, like the event loop.
@@ -1082,6 +1245,8 @@ mod tests {
         transaction_check_request_consumer: mpmc::Consumer<WorkerRequest<TransactionCheckRequest>>,
         transaction_execution_request_consumers:
             PerWorkerRequestConsumers<TransactionExecutionRequest>,
+        footer_certificate_verification_request_consumer:
+            mpmc::Consumer<WorkerRequest<FooterCertificateVerificationRequest>>,
         outcome_receiver: Receiver<BlockVerificationToReplayMessage>,
     }
 
@@ -1110,6 +1275,13 @@ mod tests {
                     NUM_TRANSACTION_EXECUTION_WORKERS,
                     TRANSACTION_EXECUTION_QUEUE_SIZE,
                 );
+            let (
+                footer_certificate_verification_queue,
+                footer_certificate_verification_request_consumer,
+                _,
+            ) = VerificationQueue::new(
+                NonZeroUsize::new(FOOTER_CERTIFICATE_VERIFICATION_QUEUE_SIZE).unwrap(),
+            );
             let (outcome_sender, outcome_receiver) = bounded(OUTCOME_CHANNEL_SIZE);
             let message_receiver = never();
 
@@ -1120,8 +1292,10 @@ mod tests {
                 signature_verification_queue,
                 transaction_check_queue,
                 transaction_execution_queues,
+                footer_certificate_verification_queue,
                 Arc::new(AtomicBool::new(false)),
                 ShutdownOnDrop::from(Arc::new(AtomicBool::new(false))),
+                VerificationWorkers::none(),
                 VerificationWorkers::none(),
                 VerificationWorkers::none(),
                 VerificationWorkers::none(),
@@ -1135,6 +1309,7 @@ mod tests {
                 signature_verification_request_consumer,
                 transaction_check_request_consumer,
                 transaction_execution_request_consumers,
+                footer_certificate_verification_request_consumer,
                 outcome_receiver,
             }
         }
@@ -1154,6 +1329,19 @@ mod tests {
                     entry_view,
                 }));
             }
+        }
+
+        fn submit_footer_certificate(&mut self, bank_id: BankId) {
+            let message = FooterCertificateMessage {
+                bank_id,
+                shred_version: 0,
+                certificate: UnverifiedFooterCertificate::Finalization(
+                    BlockFinalizationCert::new_for_tests(),
+                ),
+            };
+            self.handle_message(ReplayToBlockVerificationMessage::FooterCertificate(
+                Box::new(message),
+            ));
         }
 
         fn notify_all_entries_submitted(&mut self, bank_id: BankId) {
@@ -1260,6 +1448,23 @@ mod tests {
             self.scheduler.try_flush_completed_blocks().unwrap();
         }
 
+        fn respond_footer_certificate(
+            &mut self,
+            result: Result<VerifiedFooterCertificate, FooterCertificateVerificationError>,
+        ) {
+            let request = self
+                .footer_certificate_verification_request_consumer
+                .try_read()
+                .expect("tests only respond to requests the scheduler sent");
+            self.scheduler
+                .handle_footer_certificate_verification_response(WorkerResponse {
+                    bank_id: request.bank_id,
+                    elapsed: Duration::ZERO,
+                    response: result,
+                });
+            self.scheduler.try_flush_completed_blocks().unwrap();
+        }
+
         fn try_recv_outcome(&self) -> Option<BlockVerificationToReplayMessage> {
             match self.outcome_receiver.try_recv() {
                 Ok(outcome) => Some(outcome),
@@ -1292,6 +1497,10 @@ mod tests {
                 .map(|worker_index| transaction_execution_queues.requests_in_flight(worker_index))
                 .collect()
         }
+    }
+
+    fn verified() -> BlockVerificationOutcome {
+        BlockVerificationOutcome::Verified(VerifiedFooterCertificates::default())
     }
 
     /// The tests choose the verdict of every request, so the entries need not form a valid chain.
@@ -1332,7 +1541,7 @@ mod tests {
             Some(BlockVerificationToReplayMessage {
                 slot: SLOT,
                 bank_id: BANK_ID,
-                verification_status: BlockVerificationOutcome::Verified,
+                verification_status: verified(),
             })
         );
     }
@@ -1358,8 +1567,78 @@ mod tests {
             Some(BlockVerificationToReplayMessage {
                 slot: SLOT,
                 bank_id: BANK_ID,
-                verification_status: BlockVerificationOutcome::Verified,
+                verification_status: verified(),
             })
+        );
+    }
+
+    #[test_case(
+        Ok(VerifiedFooterCertificate::Reward(None)),
+        verified();
+        "valid"
+    )]
+    #[test_case(
+        Err(FooterCertificateVerificationError::InvalidCertificate(
+            FooterCertificateError::InvalidRewardCerts(RewardCertificateError::NoRankMap),
+        )),
+        BlockVerificationOutcome::VerificationFailed(
+            VerificationFailureReason::InvalidFooterCertificate(
+                FooterCertificateError::InvalidRewardCerts(RewardCertificateError::NoRankMap),
+            ),
+        );
+        "invalid"
+    )]
+    #[test_case(
+        Err(FooterCertificateVerificationError::BankNotFound),
+        BlockVerificationOutcome::BankNotFound;
+        "bank_not_found"
+    )]
+    fn block_completes_once_its_last_footer_certificate_is_answered(
+        last_response: Result<VerifiedFooterCertificate, FooterCertificateVerificationError>,
+        expected_outcome: BlockVerificationOutcome,
+    ) {
+        let mut scheduler = ManuallyDrivenScheduler::new();
+
+        scheduler.begin_block(BANK_ID, SLOT, PARENT_BANK_LAST_ENTRY_HASH);
+        scheduler.submit_footer_certificate(BANK_ID);
+        scheduler.submit_footer_certificate(BANK_ID);
+        scheduler.respond_footer_certificate(Ok(VerifiedFooterCertificate::Reward(None)));
+        scheduler.notify_all_entries_submitted(BANK_ID);
+        assert_eq!(
+            scheduler.try_recv_outcome(),
+            None,
+            "a block must not complete while a footer certificate is being verified"
+        );
+
+        scheduler.respond_footer_certificate(last_response);
+        assert_eq!(
+            scheduler.try_recv_outcome(),
+            Some(BlockVerificationToReplayMessage {
+                slot: SLOT,
+                bank_id: BANK_ID,
+                verification_status: expected_outcome,
+            })
+        );
+    }
+
+    #[test]
+    fn footer_certificate_workers_cause_backpressure_to_replay_channel() {
+        let mut scheduler = ManuallyDrivenScheduler::new();
+
+        scheduler.begin_block(BANK_ID, SLOT, PARENT_BANK_LAST_ENTRY_HASH);
+        for _ in 0..FOOTER_CERTIFICATE_VERIFICATION_QUEUE_SIZE {
+            assert!(scheduler.scheduler.workers_can_accept_request());
+            scheduler.submit_footer_certificate(BANK_ID);
+        }
+        assert!(
+            !scheduler.scheduler.workers_can_accept_request(),
+            "replay messages must not be received while the footer certificate queue is full"
+        );
+
+        scheduler.respond_footer_certificate(Ok(VerifiedFooterCertificate::Reward(None)));
+        assert!(
+            scheduler.scheduler.workers_can_accept_request(),
+            "a response must free up room for a request"
         );
     }
 
@@ -1535,7 +1814,7 @@ mod tests {
             Some(BlockVerificationToReplayMessage {
                 slot: SLOT,
                 bank_id: BANK_ID,
-                verification_status: BlockVerificationOutcome::Verified,
+                verification_status: verified(),
             })
         );
     }
@@ -1636,7 +1915,7 @@ mod tests {
             Some(BlockVerificationToReplayMessage {
                 slot: SLOT,
                 bank_id: BANK_ID,
-                verification_status: BlockVerificationOutcome::Verified,
+                verification_status: verified(),
             })
         );
     }

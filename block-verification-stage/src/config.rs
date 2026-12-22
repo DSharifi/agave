@@ -18,6 +18,9 @@ const CPUS_PER_EXECUTION_WORKER: usize = 4;
 const DEFAULT_MAX_TRANSACTION_EXECUTIONS_IN_FLIGHT_PER_WORKER: NonZeroUsize =
     NonZeroUsize::new(4).unwrap();
 const DEFAULT_MAX_TRANSACTIONS_SCANNED_PER_DISPATCH: NonZeroUsize = NonZeroUsize::new(128).unwrap();
+const DEFAULT_NUM_FOOTER_CERTIFICATE_WORKERS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
+const DEFAULT_MAX_FOOTER_CERTIFICATE_VERIFICATIONS_IN_FLIGHT: NonZeroUsize =
+    NonZeroUsize::new(16).unwrap();
 
 #[derive(Debug, Clone)]
 pub struct SchedulerConfig {
@@ -34,6 +37,8 @@ pub struct SchedulerConfig {
     pub max_transaction_executions_in_flight_per_worker: NonZeroUsize,
     /// The most checked transactions of a block considered for execution at a time.
     pub max_transactions_scanned_per_dispatch: NonZeroUsize,
+    pub num_footer_certificate_workers: NonZeroUsize,
+    pub max_footer_certificate_verifications_in_flight: NonZeroUsize,
 }
 
 impl Default for SchedulerConfig {
@@ -60,6 +65,9 @@ impl Default for SchedulerConfig {
             max_transaction_executions_in_flight_per_worker:
                 DEFAULT_MAX_TRANSACTION_EXECUTIONS_IN_FLIGHT_PER_WORKER,
             max_transactions_scanned_per_dispatch: DEFAULT_MAX_TRANSACTIONS_SCANNED_PER_DISPATCH,
+            num_footer_certificate_workers: DEFAULT_NUM_FOOTER_CERTIFICATE_WORKERS,
+            max_footer_certificate_verifications_in_flight:
+                DEFAULT_MAX_FOOTER_CERTIFICATE_VERIFICATIONS_IN_FLIGHT,
         }
     }
 }

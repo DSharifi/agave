@@ -36,6 +36,8 @@ solana-transaction-error = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+agave-bls-cert-verify = { path = "../bls-cert-verify", features = ["agave-unstable-api", "dev-context-only-utils"] }
+agave-votor-messages = { path = "../votor-messages", features = ["agave-unstable-api"] }
 solana-account = { workspace = true }
 solana-address-lookup-table-interface = { workspace = true, features = ["wincode"] }
 solana-compute-budget-interface = { workspace = true }
