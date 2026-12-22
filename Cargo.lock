@@ -9076,6 +9076,7 @@ dependencies = [
  "agave-worker-pool",
  "anyhow",
  "bitflags 2.13.2",
+ "block-verification-stage",
  "bs58",
  "bytes",
  "bzip2",
