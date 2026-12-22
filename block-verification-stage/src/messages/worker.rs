@@ -42,6 +42,7 @@ pub(crate) struct SignatureVerificationRequest {
 #[derive(Debug)]
 pub(crate) struct SignatureVerificationResponse {
     pub(crate) num_transactions: usize,
+    pub(crate) num_signatures: usize,
     pub(crate) verified: bool,
 }
 

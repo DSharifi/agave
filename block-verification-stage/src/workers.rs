@@ -18,7 +18,7 @@ use {
         num::NonZeroUsize,
         sync::{
             Arc,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         thread::{self, JoinHandle},
         time::Duration,
@@ -202,6 +202,7 @@ impl<Request: Send + Debug, Response> PerWorkerQueues<Request, Response> {
 /// A pool of worker threads answering requests, from a shared queue or one queue per worker.
 pub(crate) struct VerificationWorkers {
     worker_handles: Vec<JoinHandle<()>>,
+    num_active_workers: Arc<AtomicUsize>,
 }
 
 impl VerificationWorkers {
@@ -209,12 +210,15 @@ impl VerificationWorkers {
         thread_name_prefix: &str,
         shutdown_signal: Arc<AtomicBool>,
         num_workers: NonZeroUsize,
+        num_active_workers: usize,
         request_consumer: mpmc::Consumer<WorkerRequest<Request>>,
         response_sender: Sender<WorkerResponse<Response>>,
         verify: impl Fn(BankId, Request) -> Response + Clone + Send + 'static,
     ) -> Self {
+        let num_active_workers = Arc::new(AtomicUsize::new(num_active_workers));
         let worker_handles = (0..num_workers.get())
             .map(|index| {
+                let num_active_workers = num_active_workers.clone();
                 let request_consumer = request_consumer.clone();
                 let response_sender = response_sender.clone();
                 let exit = shutdown_signal.clone();
@@ -223,6 +227,8 @@ impl VerificationWorkers {
                     .name(format!("{thread_name_prefix}{index}"))
                     .spawn(move || {
                         run_worker(
+                            index,
+                            &num_active_workers,
                             |timeout| request_consumer.read_timeout(timeout),
                             &response_sender,
                             &exit,
@@ -233,7 +239,10 @@ impl VerificationWorkers {
             })
             .collect();
 
-        Self { worker_handles }
+        Self {
+            worker_handles,
+            num_active_workers,
+        }
     }
 
     /// Spawns a worker for each request consumer.
@@ -244,10 +253,12 @@ impl VerificationWorkers {
         response_sender: Sender<WorkerResponse<Response>>,
         verify: impl Fn(BankId, Request) -> Response + Clone + Send + 'static,
     ) -> Self {
+        let num_active_workers = Arc::new(AtomicUsize::new(request_consumers.len()));
         let worker_handles = request_consumers
             .into_iter()
             .enumerate()
             .map(|(index, mut request_consumer)| {
+                let num_active_workers = num_active_workers.clone();
                 let response_sender = response_sender.clone();
                 let exit = shutdown_signal.clone();
                 let verify = verify.clone();
@@ -255,6 +266,8 @@ impl VerificationWorkers {
                     .name(format!("{thread_name_prefix}{index}"))
                     .spawn(move || {
                         run_worker(
+                            index,
+                            &num_active_workers,
                             |timeout| request_consumer.read_timeout(timeout),
                             &response_sender,
                             &exit,
@@ -265,7 +278,10 @@ impl VerificationWorkers {
             })
             .collect();
 
-        Self { worker_handles }
+        Self {
+            worker_handles,
+            num_active_workers,
+        }
     }
 
     /// No worker threads, for tests that act as the workers themselves.
@@ -273,6 +289,21 @@ impl VerificationWorkers {
     pub(crate) fn none() -> Self {
         Self {
             worker_handles: Vec::new(),
+            num_active_workers: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub(crate) fn set_num_active_workers(&self, num_active_workers: usize) {
+        let previous_num_active_workers = self
+            .num_active_workers
+            .swap(num_active_workers, Ordering::Relaxed);
+        let newly_active_workers = self
+            .worker_handles
+            .iter()
+            .take(num_active_workers)
+            .skip(previous_num_active_workers);
+        for worker_handle in newly_active_workers {
+            worker_handle.thread().unpark();
         }
     }
 
@@ -284,12 +315,21 @@ impl VerificationWorkers {
 }
 
 fn run_worker<Request, Response>(
+    worker_index: usize,
+    num_active_workers: &AtomicUsize,
     mut read_request: impl FnMut(Duration) -> Result<WorkerRequest<Request>, WaitError>,
     response_sender: &Sender<WorkerResponse<Response>>,
     shutdown_signal: &AtomicBool,
     verify: impl Fn(BankId, Request) -> Response,
 ) {
     while !shutdown_signal.load(Ordering::Relaxed) {
+        // An inactive worker parks rather than waiting on the request queue, so that writing a
+        // request never has to wake it.
+        if worker_index >= num_active_workers.load(Ordering::Relaxed) {
+            thread::park_timeout(EXIT_POLL_INTERVAL);
+            continue;
+        }
+
         let WorkerRequest { bank_id, request } = match read_request(EXIT_POLL_INTERVAL) {
             Ok(request) => request,
             Err(WaitError::Timeout) => continue,
@@ -309,5 +349,101 @@ fn run_worker<Request, Response>(
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {super::*, crossbeam_channel::unbounded};
+
+    const BANK_ID: BankId = BankId::new(1);
+    const THREAD_NAME_PREFIX: &str = "testWorker";
+    const RECV_TIMEOUT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn workers_beyond_the_active_ones_do_not_read_requests() {
+        const NUM_REQUESTS: usize = 8;
+        let shutdown_signal = Arc::new(AtomicBool::new(false));
+        let (mut queue, request_consumer, response_sender) =
+            VerificationQueue::new(NonZeroUsize::new(NUM_REQUESTS).unwrap());
+        let workers = VerificationWorkers::spawn(
+            THREAD_NAME_PREFIX,
+            shutdown_signal.clone(),
+            NonZeroUsize::new(2).unwrap(),
+            1,
+            request_consumer,
+            response_sender,
+            |_bank_id, _request: usize| thread::current().name().map(str::to_owned),
+        );
+
+        for request in 0..NUM_REQUESTS {
+            queue.send(WorkerRequest {
+                bank_id: BANK_ID,
+                request,
+            });
+        }
+        let worker_names: Vec<Option<String>> = (0..NUM_REQUESTS)
+            .map(|_| {
+                queue
+                    .response_receiver()
+                    .recv_timeout(RECV_TIMEOUT)
+                    .expect("the active worker answers every request")
+                    .response
+            })
+            .collect();
+        assert_eq!(
+            worker_names,
+            vec![Some(format!("{THREAD_NAME_PREFIX}0")); NUM_REQUESTS]
+        );
+
+        shutdown_signal.store(true, Ordering::Relaxed);
+        workers.join_workers();
+    }
+
+    #[test]
+    fn newly_active_workers_read_requests() {
+        let shutdown_signal = Arc::new(AtomicBool::new(false));
+        let (started_sender, started_receiver) = unbounded();
+        let (release_sender, release_receiver) = unbounded();
+        let (mut queue, request_consumer, response_sender) =
+            VerificationQueue::new(NonZeroUsize::new(2).unwrap());
+        let verify = move |_bank_id, blocks_until_released: bool| {
+            if blocks_until_released {
+                started_sender.send(()).unwrap();
+                release_receiver.recv().unwrap();
+            }
+            thread::current().name().map(str::to_owned)
+        };
+        let workers = VerificationWorkers::spawn(
+            THREAD_NAME_PREFIX,
+            shutdown_signal.clone(),
+            NonZeroUsize::new(2).unwrap(),
+            1,
+            request_consumer,
+            response_sender,
+            verify,
+        );
+
+        queue.send(WorkerRequest {
+            bank_id: BANK_ID,
+            request: true,
+        });
+        started_receiver
+            .recv_timeout(RECV_TIMEOUT)
+            .expect("the active worker reads the request");
+        workers.set_num_active_workers(2);
+        queue.send(WorkerRequest {
+            bank_id: BANK_ID,
+            request: false,
+        });
+        let response = queue
+            .response_receiver()
+            .recv_timeout(RECV_TIMEOUT)
+            .expect("the newly active worker answers while the other one is busy");
+        assert_eq!(response.response, Some(format!("{THREAD_NAME_PREFIX}1")));
+
+        release_sender.send(()).unwrap();
+        shutdown_signal.store(true, Ordering::Relaxed);
+        workers.join_workers();
     }
 }
