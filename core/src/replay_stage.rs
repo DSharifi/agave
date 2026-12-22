@@ -2060,15 +2060,7 @@ impl ReplayStage {
             let prev_leader_slot = progress.get_bank_prev_leader_slot(bank);
             progress.insert(
                 bank.slot(),
-                ForkProgress::new_from_bank(
-                    bank,
-                    my_pubkey,
-                    vote_account,
-                    prev_leader_slot,
-                    0,
-                    0,
-                    None,
-                ),
+                ForkProgress::new_from_bank(bank, my_pubkey, vote_account, prev_leader_slot, 0, 0),
             );
         }
         let root = root_bank.slot();
@@ -3752,15 +3744,21 @@ impl ReplayStage {
         let num_dropped_blocks_on_fork = stats.num_dropped_blocks_on_fork + new_dropped_blocks;
 
         let bank_progress = progress.entry(bank.slot()).or_insert_with(|| {
-            ForkProgress::new_from_bank(
-                &bank,
-                my_pubkey,
-                vote_account,
-                prev_leader_slot,
-                num_blocks_on_fork,
-                num_dropped_blocks_on_fork,
+            let replay_progress = ConfirmationProgress::new_with_async_verification(
+                bank.last_blockhash(),
                 async_verification_freelist.pop(),
-            )
+            );
+            ForkProgress {
+                replay_progress: Arc::new(RwLock::new(replay_progress)),
+                ..ForkProgress::new_from_bank(
+                    &bank,
+                    my_pubkey,
+                    vote_account,
+                    prev_leader_slot,
+                    num_blocks_on_fork,
+                    num_dropped_blocks_on_fork,
+                )
+            }
         });
 
         Some(BankReplayTracker {
@@ -5564,7 +5562,6 @@ impl ReplayStage {
                         None,
                         0,
                         0,
-                        None,
                     );
                     {
                         let mut replay_progress = fork_progress.replay_progress.write().unwrap();
