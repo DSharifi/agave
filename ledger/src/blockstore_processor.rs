@@ -47,7 +47,10 @@ use {
     solana_runtime::{
         bank::{Bank, BankId, NewBankOptions},
         bank_forks::BankForks,
-        block_component_processor::BlockComponentProcessorError,
+        block_component_processor::{
+            BlockComponentProcessorError,
+            footer::{UnverifiedBlockFooter, VerifiedFooterCertificates},
+        },
         commitment::VOTE_THRESHOLD_SIZE,
         installed_scheduler_pool::BankWithScheduler,
         leader_schedule_utils::leader_slot_index,
@@ -1520,23 +1523,20 @@ pub fn confirm_slot(
                 if let Some(parent_bank) = bank.parent() {
                     let allow_initial_update_parent =
                         replay_starts_at_update_parent && marker.is_update_parent();
-                    processor
+                    let footer = processor
                         .on_marker(
                             bank,
                             parent_bank,
                             shred_version,
                             marker,
                             allow_initial_update_parent,
-                            finalization_cert_sender,
                             migration_status,
-                            &mut timing.batch_execute.totals,
                         )
                         .inspect_err(|err| {
                             if !matches!(
                                 err,
                                 BlockComponentProcessorError::AbandonedBank(_)
                                     | BlockComponentProcessorError::AlpenglowMigrationTransition
-                                    | BlockComponentProcessorError::TransactionExecution(_)
                             ) {
                                 warn!(
                                     "BlockComponentProcessor::on_marker() for slot {slot} failed \
@@ -1544,6 +1544,36 @@ pub fn confirm_slot(
                                 );
                             }
                         })?;
+                    if let Some(footer) = footer {
+                        let UnverifiedBlockFooter {
+                            bank_update,
+                            certificates,
+                        } = footer;
+                        let mut verified_certificates = VerifiedFooterCertificates::default();
+                        for certificate in certificates {
+                            let verified_certificate = certificate
+                                .verify(bank, shred_version)
+                                .map_err(BlockComponentProcessorError::from)
+                                .inspect_err(|err| {
+                                    warn!("Block footer of slot {slot} failed to verify: {err}");
+                                })?;
+                            verified_certificates.insert(verified_certificate);
+                        }
+
+                        // We need to wait for any in progress execution before modifying account
+                        // state
+                        if let Some((result, execute_time)) = bank.wait_for_completed_scheduler() {
+                            timing.batch_execute.totals.accumulate(&execute_time);
+                            result.map_err(BlockComponentProcessorError::TransactionExecution)?;
+                        }
+
+                        bank_update.apply(
+                            bank,
+                            verified_certificates,
+                            &migration_status.my_pubkey(),
+                            finalization_cert_sender,
+                        )?;
+                    }
                     if let Some(block_footer) = block_footer
                         && let Some(entry_notification_sender) = entry_notification_sender
                         && let Err(err) = send_entry_notification(

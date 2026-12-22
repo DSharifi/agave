@@ -1,25 +1,24 @@
 use {
     crate::{
         bank::Bank,
-        block_component_processor::vote_reward::{
-            CalcVoteRewardUpdateVoteStatesError, calc_vote_rewards_update_vote_states,
+        block_component_processor::{
+            footer::{FooterBankUpdate, UnverifiedBlockFooter, UnverifiedFooterCertificate},
+            vote_reward::{
+                CalcVoteRewardUpdateVoteStatesError, calc_vote_rewards_update_vote_states,
+            },
         },
         installed_scheduler_pool::BankWithScheduler,
         leader_schedule_utils::leader_slot_index,
-        validated_block_finalization::{
-            BlockFinalizationCertError, ValidatedBlockFinalizationCert,
-        },
+        validated_block_finalization::BlockFinalizationCertError,
         validated_reward_certificate::{Error as ValidatedRewardCertError, ValidatedRewardCert},
     },
     agave_votor_messages::{
-        certificate::{CertSignature, Certificate, CertificateType, GenesisCert},
+        certificate::{CertSignature, CertificateType, GenesisCert},
         consensus_message::Block,
         migration::MigrationStatus,
         unverified_vote_message::UnverifiedCertificate,
     },
-    crossbeam_channel::{Sender, TrySendError},
     log::*,
-    smallvec::{SmallVec, smallvec},
     solana_clock::Slot,
     solana_entry::{
         block_component::{
@@ -31,12 +30,12 @@ use {
     solana_hash::Hash,
     solana_measure::measure_us,
     solana_pubkey::Pubkey,
-    solana_svm_timings::ExecuteTimings,
     solana_transaction_error::TransactionError,
     std::{collections::HashSet, sync::Arc},
     thiserror::Error,
 };
 
+pub mod footer;
 pub(crate) mod vote_reward;
 
 #[derive(Debug, Error)]
@@ -409,10 +408,8 @@ impl BlockComponentProcessor {
         shred_version: u16,
         marker: VersionedBlockMarker,
         allow_initial_update_parent: bool,
-        finalization_cert_sender: Option<&Sender<SmallVec<[Certificate; 2]>>>,
         migration_status: &MigrationStatus,
-        execute_timings: &mut ExecuteTimings,
-    ) -> Result<(), BlockComponentProcessorError> {
+    ) -> Result<Option<UnverifiedBlockFooter>, BlockComponentProcessorError> {
         let slot = bank.slot();
         let VersionedBlockMarker::V1(marker) = marker;
 
@@ -426,7 +423,8 @@ impl BlockComponentProcessor {
             // - once migration is fully enabled, or
             // - while we're still in the migration phase (to let us advance it)
             BlockMarkerV1::BlockHeader(header) if markers_fully_enabled || in_migration => {
-                self.on_header(header.inner(), bank.parent_slot())
+                self.on_header(header.inner(), bank.parent_slot())?;
+                Ok(None)
             }
             BlockMarkerV1::GenesisCertificate(genesis_cert_block_marker)
                 if markers_fully_enabled || in_migration =>
@@ -436,23 +434,24 @@ impl BlockComponentProcessor {
                     shred_version,
                     genesis_cert_block_marker.into_inner(),
                     migration_status,
-                )
+                )?;
+                Ok(None)
             }
 
             // Everything else is only valid once migration is complete
-            BlockMarkerV1::BlockFooter(footer) if markers_fully_enabled => self.on_footer(
-                &migration_status.my_pubkey(),
-                bank,
-                parent_bank,
-                shred_version,
-                footer.into_inner(),
-                finalization_cert_sender,
-                execute_timings,
-            ),
+            BlockMarkerV1::BlockFooter(footer) if markers_fully_enabled => {
+                let footer = self.on_footer(bank, &parent_bank, footer.into_inner())?;
+                Ok(Some(footer))
+            }
 
             BlockMarkerV1::UpdateParent(update_parent) if markers_fully_enabled => {
                 if fast_leader_handover_active {
-                    self.on_update_parent(slot, update_parent.inner(), allow_initial_update_parent)
+                    self.on_update_parent(
+                        slot,
+                        update_parent.inner(),
+                        allow_initial_update_parent,
+                    )?;
+                    Ok(None)
                 } else {
                     Err(BlockComponentProcessorError::SpuriousUpdateParent)
                 }
@@ -592,19 +591,15 @@ impl BlockComponentProcessor {
 
     fn on_footer(
         &mut self,
-        my_pubkey: &Pubkey,
-        bank: &BankWithScheduler,
-        parent_bank: Arc<Bank>,
-        shred_version: u16,
+        bank: &Bank,
+        parent_bank: &Bank,
         footer: VersionedBlockFooter,
-        finalization_cert_sender: Option<&Sender<SmallVec<[Certificate; 2]>>>,
-        execute_timings: &mut ExecuteTimings,
-    ) -> Result<(), BlockComponentProcessorError> {
+    ) -> Result<UnverifiedBlockFooter, BlockComponentProcessorError> {
         self.stage.on_footer()?;
 
         let VersionedBlockFooter::V1(footer) = footer;
 
-        Self::enforce_nanosecond_clock_bounds(bank, &parent_bank, &footer)?;
+        Self::enforce_nanosecond_clock_bounds(bank, parent_bank, &footer)?;
 
         let BlockFooterV1 {
             bank_hash,
@@ -615,70 +610,23 @@ impl BlockComponentProcessor {
             notar_reward_cert,
         } = footer;
 
-        let reward_cert = ValidatedRewardCert::try_new(
-            bank,
-            shred_version,
-            &skip_reward_cert,
-            &notar_reward_cert,
-        )?;
-        let block_producer_time_nanos =
-            Self::block_producer_time_nanos_as_i64(block_producer_time_nanos)?;
-        let final_cert = block_final_cert
-            .map(|final_cert| {
-                ValidatedBlockFinalizationCert::try_from_footer(final_cert, bank, shred_version)
-                    .map_err(BlockComponentProcessorError::InvalidFinalizationCertificate)
-            })
-            .transpose()?;
-
-        let (footer_input, pool_input) = match final_cert {
-            None => (None, None),
-            Some(cert) => {
-                let (signers, finalize_cert, notarize_cert) = cert.into_parts();
-                let final_slot = finalize_cert.cert_type.slot();
-                (
-                    Some((signers, final_slot)),
-                    Some((finalize_cert, notarize_cert)),
-                )
-            }
+        let bank_update = FooterBankUpdate {
+            block_producer_time_nanos: Self::block_producer_time_nanos_as_i64(
+                block_producer_time_nanos,
+            )?,
+            bank_hash,
         };
+        let has_reward_cert = skip_reward_cert.is_some() || notar_reward_cert.is_some();
+        let reward_cert = has_reward_cert.then_some(UnverifiedFooterCertificate::Reward {
+            skip_reward_cert,
+            notar_reward_cert,
+        });
+        let finalization_cert = block_final_cert.map(UnverifiedFooterCertificate::Finalization);
 
-        // We need to wait for any in progress execution before modifying account state
-        if let Some((result, execute_time)) = bank.wait_for_completed_scheduler() {
-            execute_timings.accumulate(&execute_time);
-            result?;
-        }
-
-        let _ = Self::update_bank_with_footer_fields(
-            bank,
-            block_producer_time_nanos,
-            Some(bank_hash),
-            reward_cert,
-            footer_input
-                .as_ref()
-                .map(|(validators, slot)| (validators, *slot)),
-        )?;
-
-        // Send finalization cert(s) to consensus pool
-        if let Some((finalize_cert, notarize_cert)) = pool_input
-            && let Some(sender) = finalization_cert_sender
-        {
-            let channel_name = "finalization_cert_sender";
-            let certs = match notarize_cert {
-                None => smallvec![finalize_cert],
-                Some(c) => smallvec![finalize_cert, c],
-            };
-            match sender.try_send(certs) {
-                Ok(()) => (),
-                Err(TrySendError::Full(_)) => {
-                    warn!("{my_pubkey}: channel \"{channel_name}\" is full, dropping msg")
-                }
-                Err(TrySendError::Disconnected(_)) => {
-                    warn!("{my_pubkey}: channel \"{channel_name}\" disconnected")
-                }
-            }
-        }
-
-        Ok(())
+        Ok(UnverifiedBlockFooter {
+            bank_update,
+            certificates: reward_cert.into_iter().chain(finalization_cert).collect(),
+        })
     }
 
     fn on_header(
@@ -814,7 +762,7 @@ pub struct VoteAccountUpdateStats {
 #[cfg(test)]
 mod tests {
     use {
-        super::*,
+        super::{footer::VerifiedFooterCertificates, *},
         crate::{
             bank::{Bank, SlotLeader},
             bank_forks::BankForks,
@@ -980,12 +928,10 @@ mod tests {
 
     #[test]
     fn test_on_footer_sets_timestamp() {
-        let my_pubkey = Pubkey::new_unique();
         let mut processor = processor_after_header();
 
         let (parent, bank_forks) = create_test_bank();
         let bank = create_child_bank(&bank_forks, &parent, 1);
-        let shred_version = rand::rng().random();
 
         // Calculate valid timestamp based on parent's time
         let parent_time_nanos = parent.clock().unix_timestamp.saturating_mul(1_000_000_000);
@@ -1000,16 +946,15 @@ mod tests {
             skip_reward_cert: None,
             notar_reward_cert: None,
         });
-        let bank_with_scheduler = BankWithScheduler::new_without_scheduler(bank.clone());
         processor
-            .on_footer(
-                &my_pubkey,
-                &bank_with_scheduler,
-                parent,
-                shred_version,
-                footer,
+            .on_footer(&bank, &parent, footer)
+            .unwrap()
+            .bank_update
+            .apply(
+                &bank,
+                VerifiedFooterCertificates::default(),
+                &Pubkey::new_unique(),
                 None,
-                &mut ExecuteTimings::default(),
             )
             .unwrap();
 
@@ -1021,9 +966,7 @@ mod tests {
 
     #[test]
     fn test_footer_sets_epoch_start_timestamp_on_epoch_change() {
-        let my_pubkey = Pubkey::new_unique();
         let mut processor = processor_after_header();
-        let shred_version = rand::rng().random();
 
         // Create genesis bank
         let genesis_config_info = create_genesis_config(10_000);
@@ -1069,16 +1012,15 @@ mod tests {
             skip_reward_cert: None,
             notar_reward_cert: None,
         });
-        let bank_with_scheduler = BankWithScheduler::new_without_scheduler(bank.clone());
         processor
-            .on_footer(
-                &my_pubkey,
-                &bank_with_scheduler,
-                parent,
-                shred_version,
-                footer,
+            .on_footer(&bank, &parent, footer)
+            .unwrap()
+            .bank_update
+            .apply(
+                &bank,
+                VerifiedFooterCertificates::default(),
+                &Pubkey::new_unique(),
                 None,
-                &mut ExecuteTimings::default(),
             )
             .unwrap();
 
@@ -1106,9 +1048,7 @@ mod tests {
         timestamp_fn: impl FnOnce(i64, i64, i64) -> i64,
         should_pass: bool,
     ) {
-        let my_pubkey = Pubkey::new_unique();
         let mut processor = processor_after_header();
-        let shred_version = rand::rng().random();
 
         let (parent, bank_forks) = create_test_bank();
         let parent_time_nanos = parent.clock().unix_timestamp.saturating_mul(1_000_000_000);
@@ -1134,16 +1074,7 @@ mod tests {
             skip_reward_cert: None,
             notar_reward_cert: None,
         });
-        let bank = BankWithScheduler::new_without_scheduler(bank);
-        let result = processor.on_footer(
-            &my_pubkey,
-            &bank,
-            parent,
-            shred_version,
-            footer,
-            None,
-            &mut ExecuteTimings::default(),
-        );
+        let result = processor.on_footer(&bank, &parent, footer);
         if should_pass {
             result.unwrap();
         } else {
@@ -1156,9 +1087,7 @@ mod tests {
 
     #[test]
     fn test_clock_bounds_without_parent_nanosecond_clock_rejects_out_of_bounds() {
-        let my_pubkey = Pubkey::new_unique();
         let mut processor = processor_after_header();
-        let shred_version = rand::rng().random();
 
         let (parent, bank_forks) = create_test_bank();
         assert_eq!(parent.get_nanosecond_clock(), None);
@@ -1180,28 +1109,15 @@ mod tests {
             skip_reward_cert: None,
             notar_reward_cert: None,
         });
-        let bank = BankWithScheduler::new_without_scheduler(bank);
         assert!(matches!(
-            processor
-                .on_footer(
-                    &my_pubkey,
-                    &bank,
-                    parent,
-                    shred_version,
-                    footer,
-                    None,
-                    &mut ExecuteTimings::default(),
-                )
-                .unwrap_err(),
+            processor.on_footer(&bank, &parent, footer).unwrap_err(),
             BlockComponentProcessorError::NanosecondClockOutOfBounds
         ));
     }
 
     #[test]
     fn test_clock_bounds_rejects_timestamp_above_i64() {
-        let my_pubkey = Pubkey::new_unique();
         let mut processor = processor_after_header();
-        let shred_version = rand::rng().random();
 
         let (parent, bank_forks) = create_test_bank();
         let parent_time_nanos = parent.clock().unix_timestamp.saturating_mul(1_000_000_000);
@@ -1216,19 +1132,8 @@ mod tests {
             skip_reward_cert: None,
             notar_reward_cert: None,
         });
-        let bank = BankWithScheduler::new_without_scheduler(bank);
         assert!(matches!(
-            processor
-                .on_footer(
-                    &my_pubkey,
-                    &bank,
-                    parent,
-                    shred_version,
-                    footer,
-                    None,
-                    &mut ExecuteTimings::default(),
-                )
-                .unwrap_err(),
+            processor.on_footer(&bank, &parent, footer).unwrap_err(),
             BlockComponentProcessorError::NanosecondClockOutOfBounds
         ));
     }
@@ -1337,10 +1242,9 @@ mod tests {
                         shred_version,
                         marker,
                         allow_initial_update_parent,
-                        None,
                         migration_status,
-                        &mut ExecuteTimings::default(),
-                    )
+                    )?;
+                    Ok(())
                 })
             }
         };
@@ -1394,10 +1298,9 @@ mod tests {
                             new_parent_block_id: BlockId::default(),
                         }),
                         allow_initial_update_parent,
-                        None,
                         migration_status,
-                        &mut ExecuteTimings::default(),
-                    )
+                    )?;
+                    Ok(())
                 })
             }
         };

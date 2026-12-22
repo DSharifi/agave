@@ -50,7 +50,7 @@ pub enum BlockFinalizationCertError {
 /// There are two ways a block can be finalized:
 /// - `Finalize`: Slow finalization with both a Finalize certificate and a Notarize certificate
 /// - `FastFinalize`: Fast finalization with a single FinalizeFast certificate
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
 enum ValidatedBlockFinalizationCertKind {
     /// Slow finalization: requires both a Finalize cert and a Notarize cert for the same slot
@@ -68,7 +68,7 @@ enum ValidatedBlockFinalizationCertKind {
 ///
 /// This type can only be constructed through validation methods, providing
 /// compile-time guarantees that the contained certificates are valid.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidatedBlockFinalizationCert {
     kind: ValidatedBlockFinalizationCertKind,
     signers: HashSet<Pubkey>,
