@@ -2589,7 +2589,7 @@ pub fn fill_blockstore_slot_with_ticks(
     // Only slot 0 can be equal to the parent_slot
     assert!(slot.saturating_sub(1) >= parent_slot);
     let num_slots = (slot - parent_slot).max(1);
-    let entries = create_ticks(num_slots * ticks_per_slot, 0, last_entry_hash);
+    let entries = create_ticks(num_slots * ticks_per_slot, 1, last_entry_hash);
     let last_entry_hash = entries.last().unwrap().hash;
 
     blockstore
@@ -2933,7 +2933,7 @@ pub mod tests {
         // Write slot 1 with one tick missing
         let parent_slot = 0;
         let slot = 1;
-        let entries = create_ticks(ticks_per_slot - 1, 0, blockhash);
+        let entries = create_ticks(ticks_per_slot - 1, 1, blockhash);
         assert_matches!(
             blockstore.write_entries(
                 slot,
@@ -2993,7 +2993,7 @@ pub mod tests {
         let (ledger_path, blockhash) = create_new_tmp_ledger_auto_delete!(&genesis_config);
         let blockstore = Blockstore::open(ledger_path.path()).unwrap();
 
-        let mut entries = create_ticks(ticks_per_slot, 0, blockhash);
+        let mut entries = create_ticks(ticks_per_slot, 1, blockhash);
         let trailing_entry = {
             let keypair = Keypair::new();
             let tx = system_transaction::transfer(&mint_keypair, &keypair.pubkey(), 1, blockhash);
@@ -3049,6 +3049,7 @@ pub mod tests {
 
         // Create a new ledger with slot 0 full of ticks
         let (ledger_path, mut blockhash) = create_new_tmp_ledger_auto_delete!(&genesis_config);
+        let slot_0_last_entry_hash = blockhash;
         debug!("ledger_path: {ledger_path:?}");
 
         let blockstore = Blockstore::open(ledger_path.path()).unwrap();
@@ -3058,7 +3059,7 @@ pub mod tests {
         {
             let parent_slot = 0;
             let slot = 1;
-            let mut entries = create_ticks(ticks_per_slot, 0, blockhash);
+            let mut entries = create_ticks(ticks_per_slot, 1, blockhash);
             blockhash = entries.last().unwrap().hash;
 
             // throw away last one
@@ -3103,7 +3104,7 @@ pub mod tests {
             run_verification: true,
             ..ProcessOptions::default()
         };
-        fill_blockstore_slot_with_ticks(&blockstore, ticks_per_slot, 3, 0, blockhash);
+        fill_blockstore_slot_with_ticks(&blockstore, ticks_per_slot, 3, 0, slot_0_last_entry_hash);
         // Slot 0 should not show up in the ending bank_forks_info
         let (bank_forks, ..) = test_process_blockstore(&genesis_config, &blockstore, &opts);
 
@@ -3502,13 +3503,11 @@ pub mod tests {
         agave_logger::setup();
         let leader_pubkey = solana_pubkey::new_rand();
         let mint = 100_000;
-        let hashes_per_tick_genesis = 12;
         let GenesisConfigInfo {
-            mut genesis_config,
+            genesis_config,
             mint_keypair,
             ..
         } = create_genesis_config_with_tower_leader(mint, &leader_pubkey, 50);
-        genesis_config.poh_config.hashes_per_tick = Some(hashes_per_tick_genesis);
         let (ledger_path, mut last_entry_hash) =
             create_new_tmp_ledger_auto_delete!(&genesis_config);
         debug!("ledger_path: {ledger_path:?}");
@@ -3537,15 +3536,13 @@ pub mod tests {
             entries.push(entry);
         }
 
-        let hashes_per_tick = genesis_config.poh_config.hashes_per_tick.unwrap_or(0);
-        let remaining_hashes = hashes_per_tick - entries.len() as u64;
-        let tick_entry = next_entry_mut(&mut last_entry_hash, remaining_hashes, vec![]);
+        let tick_entry = next_entry_mut(&mut last_entry_hash, 1, vec![]);
         entries.push(tick_entry);
 
         // Fill up the rest of slot 1 with ticks
         entries.extend(create_ticks(
             genesis_config.ticks_per_slot - 1,
-            hashes_per_tick,
+            1,
             last_entry_hash,
         ));
         let last_blockhash = entries.last().unwrap().hash;
@@ -4876,7 +4873,7 @@ pub mod tests {
     ) {
         // Add votes to `last_slot` so that `root` will be confirmed
         let vote_entry = next_entry(parent_blockhash, 1, vec![vote_tx]);
-        let mut entries = create_ticks(ticks_per_slot, 0, vote_entry.hash);
+        let mut entries = create_ticks(ticks_per_slot, 1, vote_entry.hash);
         entries.insert(0, vote_entry);
         blockstore
             .write_entries(
@@ -6414,7 +6411,7 @@ pub mod tests {
                 blockhash,
             )],
         );
-        let tick_entries = create_ticks(migration_slot * ticks_per_slot, 0, user_entry.hash);
+        let tick_entries = create_ticks(migration_slot * ticks_per_slot, 1, user_entry.hash);
         blockstore
             .write_entries(
                 migration_slot,

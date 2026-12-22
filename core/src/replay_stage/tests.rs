@@ -866,10 +866,9 @@ fn test_dead_fork_transaction_error() {
     let res = check_dead_fork(|_keypair, bank| {
         let blockhash = bank.last_blockhash();
         let slot = bank.slot();
-        let hashes_per_tick = bank.hashes_per_tick().unwrap_or(0);
         let entry = entry::next_entry(
             &blockhash,
-            hashes_per_tick.saturating_sub(1),
+            1,
             vec![
                 // valid transfer
                 system_transaction::transfer(&keypair1, &keypair2.pubkey(), 2, blockhash),
@@ -908,11 +907,10 @@ fn test_dead_fork_entry_verification_failure() {
         let blockhash = bank.last_blockhash();
         let slot = bank.slot();
         let bad_hash = hash(&[2; 30]);
-        let hashes_per_tick = bank.hashes_per_tick().unwrap_or(0);
         let entry = entry::next_entry(
             // Use wrong blockhash so that the entry causes an entry verification failure
             &bad_hash,
-            hashes_per_tick.saturating_sub(1),
+            1,
             vec![system_transaction::transfer(
                 genesis_keypair,
                 &keypair2.pubkey(),

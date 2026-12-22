@@ -6450,8 +6450,12 @@ pub mod tests {
             .set_highest_super_majority_root(260);
 
         let num_partitions = 3;
-        let blockhash = Hash::default(); // the test doesn't fill a real parent blockhash
-        let hasher = EpochRewardsHasher::new(num_partitions, &blockhash);
+        let parent_entries = rpc
+            .blockstore
+            .get_slot_entries(first_slot_of_epoch - 1, 0)
+            .unwrap();
+        let parent_blockhash = parent_entries.last().unwrap().hash;
+        let hasher = EpochRewardsHasher::new(num_partitions, &parent_blockhash);
         let mut all_partition_rewards = [vec![], vec![], vec![]];
         let stake_only_partition = hasher
             .clone()
