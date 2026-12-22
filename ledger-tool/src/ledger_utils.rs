@@ -5,6 +5,7 @@ use {
         snapshot_config::{SnapshotConfig, SnapshotUsage},
         snapshot_hash::StartingSnapshotHashes,
     },
+    block_verification_stage::{SchedulerConfig, TransactionExecutionContext},
     clap::{ArgMatches, value_t, value_t_or_exit, values_t_or_exit},
     crossbeam_channel::unbounded,
     log::*,
@@ -24,6 +25,7 @@ use {
     },
     solana_ledger::{
         bank_forks_utils::{self, BankForksUtilsError},
+        block_verification_sessions::BlockVerificationSessions,
         blockstore::{Blockstore, BlockstoreError},
         blockstore_options::{AccessType, BlockstoreOptions, BlockstoreRecoveryMode},
         blockstore_processor::{self, BlockstoreProcessorError, ProcessOptions},
@@ -44,7 +46,6 @@ use {
         transaction_execution::TransactionStatusSender,
     },
     solana_shred_version::compute_shred_version,
-    solana_unified_scheduler_pool::DefaultSchedulerPool,
     std::{
         path::{Path, PathBuf},
         process::exit,
@@ -405,27 +406,18 @@ pub fn load_and_process_ledger(
         "Using: block-verification-method: {block_verification_method}, block-production-method: \
          {block_production_method}",
     );
-    let unified_scheduler_handler_threads =
-        value_t!(arg_matches, "unified_scheduler_handler_threads", usize).ok();
-    match block_verification_method {
-        BlockVerificationMethod::UnifiedScheduler => {
-            let no_replay_vote_sender = None;
-            let no_prioritization_fee_cache = None;
-
-            let scheduler_pool = DefaultSchedulerPool::new(
-                unified_scheduler_handler_threads,
-                process_options.runtime_config.log_messages_bytes_limit,
-                transaction_status_sender.clone(),
-                no_replay_vote_sender,
-                no_prioritization_fee_cache,
-                None,
-            );
-            bank_forks
-                .write()
-                .unwrap()
-                .install_scheduler_pool(scheduler_pool);
-        }
-    }
+    let transaction_execution_context = TransactionExecutionContext {
+        transaction_status_sender: transaction_status_sender.clone(),
+        log_messages_bytes_limit: process_options.runtime_config.log_messages_bytes_limit,
+        prioritization_fee_cache: None,
+    };
+    let stage = block_verification_stage::run_scheduler(
+        SchedulerConfig::default(),
+        exit.clone(),
+        bank_forks.clone(),
+        transaction_execution_context,
+    );
+    let mut block_verification_sessions = BlockVerificationSessions::new(stage);
 
     let (snapshot_request_sender, snapshot_request_receiver) = crossbeam_channel::unbounded();
 
@@ -474,6 +466,7 @@ pub fn load_and_process_ledger(
         transaction_status_sender.as_ref(),
         None, // entry_notification_sender
         Some(&snapshot_controller),
+        &mut block_verification_sessions,
     )
     .map(|_| LoadAndProcessLedgerOutput {
         bank_forks,

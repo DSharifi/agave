@@ -48,6 +48,7 @@ use {
         migration::{GENESIS_VOTE_REFRESH, MigrationStatus},
         vote::Vote,
     },
+    block_verification_stage::stage::SchedulerShutdownError,
     crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, select},
     itertools::Itertools,
     smallvec::SmallVec,
@@ -59,12 +60,12 @@ use {
     solana_keypair::Keypair,
     solana_leader_schedule::{NUM_CONSECUTIVE_LEADER_SLOTS, SlotLeader},
     solana_ledger::{
+        block_verification_sessions::BlockVerificationSessions,
         blockstore::{Blockstore, BlockstoreError, UpdateParentReceiver},
         blockstore_meta::BlockLocation,
         blockstore_processor::{
-            self, AsyncVerificationProgress, BlockstoreProcessorError, ChainedBlockIdCheck,
-            ConfirmationProgress, ExecuteBatchesInternalMetrics, ReplaySlotStats,
-            ReplayVerificationWorkerPool, check_chained_block_id,
+            self, BlockstoreProcessorError, ChainedBlockIdCheck, ConfirmationProgress,
+            ReplaySlotStats, check_chained_block_id,
         },
         entry_notifier_service::EntryNotifierSender,
         leader_schedule_cache::LeaderScheduleCache,
@@ -105,7 +106,7 @@ use {
     solana_vote_program::vote_state::MAX_LOCKOUT_HISTORY,
     std::{
         collections::{BTreeSet, HashMap, HashSet},
-        num::{NonZeroUsize, Saturating},
+        num::Saturating,
         result,
         sync::{
             Arc, RwLock,
@@ -135,7 +136,6 @@ pub const SUPERMINORITY_THRESHOLD: f64 = 1f64 / 3f64;
 pub const MAX_UNCONFIRMED_SLOTS: usize = 5;
 pub const DUPLICATE_LIVENESS_THRESHOLD: f64 = 0.1;
 pub const DUPLICATE_THRESHOLD: f64 = 1.0 - SWITCH_FORK_THRESHOLD - DUPLICATE_LIVENESS_THRESHOLD;
-const ASYNC_VERIFICATION_FREELIST_CAPACITY: usize = 5;
 
 pub(crate) const MAX_VOTE_SIGNATURES: usize = 200;
 const MAX_VOTE_REFRESH_INTERVAL_MILLIS: usize = 5000;
@@ -178,6 +178,9 @@ enum ReplayStageError {
         #[source]
         source: TransactionStatusSenderError,
     },
+
+    #[error("block verification stage shut down")]
+    BlockVerificationStageShutdown,
 }
 
 // Implement a destructor for the ReplayStage thread to signal it exited
@@ -246,20 +249,6 @@ struct BankReplayResultTracker {
     bank_replay_tracker: Option<BankReplayTracker>,
 }
 
-enum SchedulerReplayOutcome {
-    NoSchedulerReplay,
-    SchedulerReplayCompleted(Result<(), BlockstoreProcessorError>),
-}
-
-struct CompletedBankReplay {
-    // Metrics around replaying this bank.
-    replay_stats: Arc<RwLock<ReplaySlotStats>>,
-    // Accounting around replaying this bank.
-    replay_progress: Arc<RwLock<ConfirmationProgress>>,
-    // True when the bank completed via the unified scheduler path.
-    is_unified_scheduler_enabled: bool,
-}
-
 struct ProcessActiveBanksContext {
     bank_forks: Arc<RwLock<BankForks>>,
     blockstore: Arc<Blockstore>,
@@ -274,7 +263,6 @@ struct ProcessActiveBanksContext {
     ancestor_hashes_replay_update_sender: AncestorHashesReplayUpdateSender,
     block_metadata_notifier: Option<BlockMetadataNotifierArc>,
     votor_event_sender: VotorEventSender,
-    replay_verification_worker_pool: ReplayVerificationWorkerPool,
     migration_status: Arc<MigrationStatus>,
 }
 
@@ -442,7 +430,6 @@ pub struct ReplayStageConfig {
     // Stops voting until this slot has been reached. Should be used to avoid
     // duplicate voting which can lead to slashing.
     pub wait_to_vote_slot: Option<Slot>,
-    pub replay_transactions_threads: NonZeroUsize,
     pub blockstore: Arc<Blockstore>,
     pub bank_forks: Arc<RwLock<BankForks>>,
     pub cluster_info: Arc<ClusterInfo>,
@@ -455,6 +442,7 @@ pub struct ReplayStageConfig {
     pub replay_highest_frozen: Arc<ReplayHighestFrozen>,
     pub highest_parent_ready: Arc<RwLock<(Slot, Block)>>,
     pub(crate) replay_arena: Option<Arena>,
+    pub block_verification_sessions: BlockVerificationSessions,
 }
 
 pub struct ReplaySenders {
@@ -763,7 +751,6 @@ impl ReplayStage {
             wait_for_vote_to_start_leader,
             tower_storage,
             wait_to_vote_slot,
-            replay_transactions_threads,
             blockstore,
             bank_forks,
             cluster_info,
@@ -776,6 +763,7 @@ impl ReplayStage {
             replay_highest_frozen,
             highest_parent_ready,
             replay_arena,
+            mut block_verification_sessions,
         } = config;
 
         let ReplaySenders {
@@ -900,17 +888,12 @@ impl ReplayStage {
                 unfrozen_gossip_verified_vote_hashes,
                 epoch_slots_frozen_slots,
             };
-            // AsyncVerificationProgress does a large allocation for its internal channel, so we
-            // keep a free list to avoid doing one of those for each slot
-            let mut async_verification_freelist = Vec::new();
             let mut pending_switch = None;
             let working_bank = {
                 let r_bank_forks = bank_forks.read().unwrap();
                 r_bank_forks.working_bank()
             };
             let mut last_threshold_failure_slot = 0;
-            let replay_verification_worker_pool =
-                ReplayVerificationWorkerPool::new(replay_transactions_threads);
 
             let process_active_banks_context = ProcessActiveBanksContext {
                 bank_forks: bank_forks.clone(),
@@ -926,7 +909,6 @@ impl ReplayStage {
                 ancestor_hashes_replay_update_sender: ancestor_hashes_replay_update_sender.clone(),
                 block_metadata_notifier: block_metadata_notifier.clone(),
                 votor_event_sender: votor_event_sender.clone(),
-                replay_verification_worker_pool,
                 migration_status: migration_status.clone(),
             };
             let process_bank_forks_context = ProcessBankForksContext {
@@ -968,7 +950,7 @@ impl ReplayStage {
                         &process_bank_forks_context,
                         &my_pubkey,
                         &mut progress,
-                        &mut async_verification_freelist,
+                        &mut block_verification_sessions,
                     ),
                     Err(TryRecvError::Disconnected)
                 ) {
@@ -980,7 +962,7 @@ impl ReplayStage {
                     &blockstore,
                     &bank_forks,
                     &mut progress,
-                    &mut async_verification_freelist,
+                    &mut block_verification_sessions,
                     &update_parent_receiver,
                     &replay_vote_sender,
                     migration_status.as_ref(),
@@ -1025,8 +1007,8 @@ impl ReplayStage {
                 let mut new_frozen_slots = match Self::process_active_banks(
                     cluster_info.my_shred_version(),
                     &process_active_banks_context,
+                    &mut block_verification_sessions,
                     &mut progress,
-                    &mut async_verification_freelist,
                     &mut latest_validator_votes_for_frozen_banks,
                     &mut duplicate_slots_to_repair,
                     &mut purge_repair_slot_counter,
@@ -1098,7 +1080,7 @@ impl ReplayStage {
                         &rpc_subscriptions,
                         &slot_status_notifier,
                         &mut progress,
-                        &mut async_verification_freelist,
+                        &mut block_verification_sessions,
                         &replay_vote_sender,
                         migration_status.as_ref(),
                         entry_notification_sender.as_ref(),
@@ -1136,7 +1118,7 @@ impl ReplayStage {
                             &blockstore,
                             &bank_forks,
                             &mut progress,
-                            &mut async_verification_freelist,
+                            &mut block_verification_sessions,
                             transaction_status_sender.as_ref(),
                         )
                     {
@@ -1614,10 +1596,15 @@ impl ReplayStage {
                     let bank_forks_command_receiver = bank_forks_controller_receiver.receiver();
                     let set_root_signal_receiver =
                         bank_forks_controller_receiver.set_root_signal_receiver();
+                    let outcome_receiver = block_verification_sessions.outcome_receiver().clone();
                     select! {
                         recv(ledger_signal_receiver) -> result => match result {
                             Err(_) => break,
                             Ok(_) => trace!("blockstore signal"),
+                        },
+                        recv(outcome_receiver) -> result => match result {
+                            Err(_) => break,
+                            Ok(message) => block_verification_sessions.record_outcome(message),
                         },
                         recv(bank_forks_command_receiver) -> result => match result {
                             Err(_) => break,
@@ -1626,7 +1613,7 @@ impl ReplayStage {
                                     command,
                                     &process_bank_forks_context,
                                     &mut progress,
-                                    &mut async_verification_freelist,
+                                    &mut block_verification_sessions,
                                 );
                             }
                         },
@@ -1644,6 +1631,11 @@ impl ReplayStage {
                     replay_active_banks_time.as_us(),
                     wait_receive_time.as_us(),
                 );
+            }
+            // The block verification stage runs until exit is set
+            exit.store(true, Ordering::Relaxed);
+            if let Err(err) = block_verification_sessions.join() {
+                error!("block verification stage exited with an error: {err:?}");
             }
             info!("ReplayStage has stopped");
         };
@@ -2459,7 +2451,7 @@ impl ReplayStage {
         blockstore: &Blockstore,
         bank_forks: &RwLock<BankForks>,
         progress: &mut ProgressMap,
-        async_verification_freelist: &mut Vec<AsyncVerificationProgress>,
+        block_verification_sessions: &mut BlockVerificationSessions,
         transaction_status_sender: Option<&TransactionStatusSender>,
     ) -> Result<(), ReplayStageError> {
         let root = bank_forks.read().unwrap().root();
@@ -2582,7 +2574,7 @@ impl ReplayStage {
             slots_to_clear,
             bank_forks,
             progress,
-            async_verification_freelist,
+            block_verification_sessions,
             transaction_status_sender.map(|transaction_status_sender| {
                 (
                     transaction_status_sender,
@@ -2621,7 +2613,7 @@ impl ReplayStage {
         slots_to_clear: impl IntoIterator<Item = Slot>,
         bank_forks: &RwLock<BankForks>,
         progress: &mut ProgressMap,
-        async_verification_freelist: &mut Vec<AsyncVerificationProgress>,
+        block_verification_sessions: &mut BlockVerificationSessions,
         transaction_history_purge: Option<(
             &TransactionStatusSender,
             TransactionHistoryPurgeSource,
@@ -2634,22 +2626,22 @@ impl ReplayStage {
             return Ok(());
         }
 
-        // Wait for async verify to complete
         for slot in &slots_to_purge {
-            if let Some(replay_progress) = progress.remove(slot) {
-                let mut w_replay_progress = replay_progress.replay_progress.write().unwrap();
-                let _ = w_replay_progress.wait_for_all_verification_results(&mut 0, &mut 0);
-                Self::recycle_async_verification(
-                    async_verification_freelist,
-                    w_replay_progress.take_async_verification(),
-                );
-            }
+            progress.remove(slot);
         }
 
         // Wait for any in progress execution
         for bank in banks_to_clear.iter() {
             bank.quiesce_transaction_execution();
             let _ = bank.wait_for_completed_scheduler();
+        }
+        for slot in &slots_to_purge {
+            let is_stage_shut_down = block_verification_sessions
+                .abort_slot_and_wait(*slot)
+                .is_err();
+            if is_stage_shut_down {
+                break;
+            }
         }
         let bank_slots_to_clear = banks_to_clear
             .iter()
@@ -2732,17 +2724,6 @@ impl ReplayStage {
             }
         }
         Ok(())
-    }
-
-    fn recycle_async_verification(
-        async_verification_freelist: &mut Vec<AsyncVerificationProgress>,
-        async_verification: Option<AsyncVerificationProgress>,
-    ) {
-        if let Some(async_verification) = async_verification
-            && async_verification_freelist.len() < ASYNC_VERIFICATION_FREELIST_CAPACITY
-        {
-            async_verification_freelist.push(async_verification);
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3132,30 +3113,45 @@ impl ReplayStage {
         replay_stats: &RwLock<ReplaySlotStats>,
         replay_progress: &RwLock<ConfirmationProgress>,
         finalization_cert_sender: &Sender<SmallVec<[Certificate; 2]>>,
+        block_verification_sessions: &mut BlockVerificationSessions,
     ) -> result::Result<usize, BlockstoreProcessorError> {
         let mut w_replay_stats = replay_stats.write().unwrap();
         let mut w_replay_progress = replay_progress.write().unwrap();
         let tx_count_before = w_replay_progress.num_txs;
-        // All errors except an Alpenglow migration transition must lead to marking the slot as
-        // dead, otherwise `check_slot_agrees_with_cluster()` in `replay_active_banks()` will
-        // break. A migration transition is handled synchronously after replay results are
-        // processed; enabling Alpenglow purges this interrupted TowerBFT bank.
-        blockstore_processor::confirm_slot(
+        // All errors except an Alpenglow migration transition and a shutdown of the block
+        // verification stage must lead to marking the slot as dead, otherwise
+        // `check_slot_agrees_with_cluster()` in `replay_active_banks()` will break. A migration
+        // transition is handled synchronously after replay results are processed; enabling
+        // Alpenglow purges this interrupted TowerBFT bank.
+        let confirmed = blockstore_processor::confirm_slot(
             &process_active_banks_context.blockstore,
             bank,
             my_shred_version,
-            &process_active_banks_context.replay_verification_worker_pool,
+            block_verification_sessions,
             &mut w_replay_stats,
             &mut w_replay_progress,
             false,
             process_active_banks_context
                 .entry_notification_sender
                 .as_ref(),
-            Some(&process_active_banks_context.replay_vote_sender),
-            Some(finalization_cert_sender),
             false,
             process_active_banks_context.migration_status.as_ref(),
-        )?;
+        );
+        let outcome = block_verification_sessions.take_outcome(bank.bank_id());
+        let completed = confirmed.and_then(|()| match outcome {
+            Some(outcome) => blockstore_processor::complete_slot(
+                bank,
+                &mut w_replay_progress,
+                outcome,
+                &process_active_banks_context.migration_status.my_pubkey(),
+                Some(finalization_cert_sender),
+            ),
+            None => Ok(()),
+        });
+        if let Err(err) = completed {
+            block_verification_sessions.abort(bank.bank_id())?;
+            return Err(err);
+        }
         let tx_count_after = w_replay_progress.num_txs;
         let tx_count = tx_count_after - tx_count_before;
         Ok(tx_count)
@@ -3707,7 +3703,6 @@ impl ReplayStage {
     fn prepare_active_bank_for_replay(
         process_active_banks_context: &ProcessActiveBanksContext,
         progress: &mut ProgressMap,
-        async_verification_freelist: &mut Vec<AsyncVerificationProgress>,
         my_pubkey: &Pubkey,
         vote_account: &Pubkey,
         replay_result: &mut ReplaySlotFromBlockstore,
@@ -3744,21 +3739,14 @@ impl ReplayStage {
         let num_dropped_blocks_on_fork = stats.num_dropped_blocks_on_fork + new_dropped_blocks;
 
         let bank_progress = progress.entry(bank.slot()).or_insert_with(|| {
-            let replay_progress = ConfirmationProgress::new_with_async_verification(
-                bank.last_blockhash(),
-                async_verification_freelist.pop(),
-            );
-            ForkProgress {
-                replay_progress: Arc::new(RwLock::new(replay_progress)),
-                ..ForkProgress::new_from_bank(
-                    &bank,
-                    my_pubkey,
-                    vote_account,
-                    prev_leader_slot,
-                    num_blocks_on_fork,
-                    num_dropped_blocks_on_fork,
-                )
-            }
+            ForkProgress::new_from_bank(
+                &bank,
+                my_pubkey,
+                vote_account,
+                prev_leader_slot,
+                num_blocks_on_fork,
+                num_dropped_blocks_on_fork,
+            )
         });
 
         Some(BankReplayTracker {
@@ -3771,7 +3759,6 @@ impl ReplayStage {
     fn prepare_active_banks_for_replay(
         process_active_banks_context: &ProcessActiveBanksContext,
         progress: &mut ProgressMap,
-        async_verification_freelist: &mut Vec<AsyncVerificationProgress>,
         my_pubkey: &Pubkey,
         vote_account: &Pubkey,
     ) -> Vec<BankReplayResultTracker> {
@@ -3795,7 +3782,6 @@ impl ReplayStage {
                 let bank_replay_tracker = Self::prepare_active_bank_for_replay(
                     process_active_banks_context,
                     progress,
-                    async_verification_freelist,
                     my_pubkey,
                     vote_account,
                     &mut replay_result,
@@ -3813,6 +3799,7 @@ impl ReplayStage {
         process_active_banks_context: &ProcessActiveBanksContext,
         bank_replay_result_tracker: BankReplayResultTracker,
         finalization_cert_sender: &Sender<SmallVec<[Certificate; 2]>>,
+        block_verification_sessions: &mut BlockVerificationSessions,
     ) -> (ReplaySlotFromBlockstore, Option<u64>) {
         let BankReplayResultTracker {
             mut replay_result,
@@ -3867,6 +3854,7 @@ impl ReplayStage {
             &replay_stats,
             &replay_progress,
             finalization_cert_sender,
+            block_verification_sessions,
         );
         replay_blockstore_time.stop();
         replay_result.replay_result = Some(blockstore_result);
@@ -3885,6 +3873,7 @@ impl ReplayStage {
         bank_replay_result_trackers: Vec<BankReplayResultTracker>,
         replay_timing: &mut ReplayLoopTiming,
         finalization_cert_sender: &Sender<SmallVec<[Certificate; 2]>>,
+        block_verification_sessions: &mut BlockVerificationSessions,
     ) -> Vec<ReplaySlotFromBlockstore> {
         bank_replay_result_trackers
             .into_iter()
@@ -3898,6 +3887,7 @@ impl ReplayStage {
                     process_active_banks_context,
                     bank_replay_result_tracker,
                     finalization_cert_sender,
+                    block_verification_sessions,
                 );
                 if let Some(replay_blockstore_us) = replay_blockstore_us {
                     replay_timing.replay_blockstore_us += replay_blockstore_us;
@@ -3907,102 +3897,10 @@ impl ReplayStage {
             .collect()
     }
 
-    fn complete_scheduler_replay(
-        bank: &BankWithScheduler,
-        replay_stats: &RwLock<ReplaySlotStats>,
-    ) -> SchedulerReplayOutcome {
-        let Some((result, completed_execute_timings)) = bank.wait_for_completed_scheduler() else {
-            return SchedulerReplayOutcome::NoSchedulerReplay;
-        };
-
-        let metrics = ExecuteBatchesInternalMetrics::new_with_timings_from_all_threads(
-            completed_execute_timings,
-        );
-        replay_stats
-            .write()
-            .unwrap()
-            .batch_execute
-            .accumulate(metrics, true);
-
-        SchedulerReplayOutcome::SchedulerReplayCompleted(
-            result.map_err(BlockstoreProcessorError::InvalidTransaction),
-        )
-    }
-
-    fn complete_replay_verification(
-        replay_stats: &RwLock<ReplaySlotStats>,
-        replay_progress: &RwLock<ConfirmationProgress>,
-        async_verification_freelist: &mut Vec<AsyncVerificationProgress>,
-    ) -> Result<(), BlockstoreProcessorError> {
-        let mut poh_verify_elapsed = 0;
-        let mut tx_verify_elapsed = 0;
-        let (verify_result, async_verification) = {
-            let mut replay_progress = replay_progress.write().unwrap();
-            (
-                replay_progress.wait_for_all_verification_results(
-                    &mut poh_verify_elapsed,
-                    &mut tx_verify_elapsed,
-                ),
-                replay_progress.take_async_verification(),
-            )
-        };
-
-        {
-            let mut stats = replay_stats.write().unwrap();
-            stats.poh_verify_elapsed += poh_verify_elapsed;
-            stats.transaction_verify_elapsed += tx_verify_elapsed;
-        }
-
-        Self::recycle_async_verification(async_verification_freelist, async_verification);
-        verify_result
-    }
-
-    fn complete_bank_replay(
-        process_active_banks_context: &ProcessActiveBanksContext,
-        bank: &BankWithScheduler,
-        bank_progress: &mut ForkProgress,
-        async_verification_freelist: &mut Vec<AsyncVerificationProgress>,
-    ) -> Result<CompletedBankReplay, BlockstoreProcessorError> {
-        let replay_stats = bank_progress.replay_stats.clone();
-
-        let scheduler_replay_outcome = Self::complete_scheduler_replay(bank, &replay_stats);
-        let is_unified_scheduler_enabled = matches!(
-            scheduler_replay_outcome,
-            SchedulerReplayOutcome::SchedulerReplayCompleted(_)
-        );
-        let verify_result = Self::complete_replay_verification(
-            &replay_stats,
-            &bank_progress.replay_progress,
-            async_verification_freelist,
-        );
-
-        // Send this whether the block was valid or not. It is only used to
-        // release buffered votes, if any.
-        let _ =
-            process_active_banks_context
-                .replay_vote_sender
-                .send(ReplayVoteMessage::BankComplete {
-                    replay_bank_id: bank.bank_id(),
-                    replay_slot: bank.slot(),
-                });
-
-        let replay_result = match scheduler_replay_outcome {
-            SchedulerReplayOutcome::NoSchedulerReplay => Ok(()),
-            SchedulerReplayOutcome::SchedulerReplayCompleted(replay_result) => replay_result,
-        };
-        replay_result.and(verify_result)?;
-
-        Ok(CompletedBankReplay {
-            replay_stats,
-            replay_progress: bank_progress.replay_progress.clone(),
-            is_unified_scheduler_enabled,
-        })
-    }
-
     fn process_replay_results(
         process_active_banks_context: &ProcessActiveBanksContext,
         progress: &mut ProgressMap,
-        async_verification_freelist: &mut Vec<AsyncVerificationProgress>,
+        block_verification_sessions: &mut BlockVerificationSessions,
         latest_validator_votes_for_frozen_banks: &mut LatestValidatorVotesForFrozenBanks,
         duplicate_slots_to_repair: &mut DuplicateSlotsToRepair,
         purge_repair_slot_counter: &mut PurgeRepairSlotCounter,
@@ -4037,7 +3935,7 @@ impl ReplayStage {
                             update_parent,
                             bank_forks,
                             progress,
-                            async_verification_freelist,
+                            block_verification_sessions,
                             duplicate_slots_to_repair,
                             purge_repair_slot_counter,
                             tbft_structs.as_deref_mut(),
@@ -4057,6 +3955,9 @@ impl ReplayStage {
                              the bank"
                         );
                         return Ok(vec![]);
+                    }
+                    Err(BlockstoreProcessorError::BlockVerificationStageShutdown) => {
+                        return Err(ReplayStageError::BlockVerificationStageShutdown);
                     }
                     Err(err) => {
                         mark_replay_dead_slot(
@@ -4083,28 +3984,14 @@ impl ReplayStage {
                     .get_mut(&bank.slot())
                     .expect("Bank fork progress entry missing for completed bank");
 
-                let completed_replay = match Self::complete_bank_replay(
-                    process_active_banks_context,
-                    bank,
-                    bank_progress,
-                    async_verification_freelist,
-                ) {
-                    Ok(completed_replay) => completed_replay,
-                    Err(err) => {
-                        mark_replay_dead_slot(
-                            bank,
-                            &err,
-                            progress,
-                            &mut process_active_banks_context.dead_slot_context(
-                                duplicate_slots_to_repair,
-                                purge_repair_slot_counter,
-                                tbft_structs.as_deref_mut(),
-                            ),
-                        );
-                        // don't try to run the remaining normal processing for the completed bank
-                        continue;
-                    }
-                };
+                // Send this whether the block was valid or not. It is only used to
+                // release buffered votes, if any.
+                let _ = process_active_banks_context.replay_vote_sender.send(
+                    ReplayVoteMessage::BankComplete {
+                        replay_bank_id: bank.bank_id(),
+                        replay_slot: bank.slot(),
+                    },
+                );
                 let is_leader_block = Self::leader_is_me(bank.leader_id(), my_pubkey);
 
                 // The block id is the merkle root of the last data shred
@@ -4173,8 +4060,8 @@ impl ReplayStage {
                     continue;
                 }
 
-                let r_replay_stats = completed_replay.replay_stats.read().unwrap();
-                let r_replay_progress = completed_replay.replay_progress.read().unwrap();
+                let r_replay_stats = bank_progress.replay_stats.read().unwrap();
+                let r_replay_progress = bank_progress.replay_progress.read().unwrap();
                 debug!(
                     "bank {} has completed replay from blockstore, contribute to update cost with \
                      {:?}",
@@ -4358,7 +4245,7 @@ impl ReplayStage {
                     r_replay_progress.num_entries,
                     r_replay_progress.num_shreds,
                     bank_complete_time.as_us(),
-                    completed_replay.is_unified_scheduler_enabled,
+                    true,
                 );
             } else {
                 trace!(
@@ -4377,8 +4264,8 @@ impl ReplayStage {
     fn process_active_banks(
         my_shred_version: u16,
         process_active_banks_context: &ProcessActiveBanksContext,
+        block_verification_sessions: &mut BlockVerificationSessions,
         progress: &mut ProgressMap,
-        async_verification_freelist: &mut Vec<AsyncVerificationProgress>,
         latest_validator_votes_for_frozen_banks: &mut LatestValidatorVotesForFrozenBanks,
         duplicate_slots_to_repair: &mut DuplicateSlotsToRepair,
         purge_repair_slot_counter: &mut PurgeRepairSlotCounter,
@@ -4388,10 +4275,15 @@ impl ReplayStage {
         replay_timing: &mut ReplayLoopTiming,
         finalization_cert_sender: &Sender<SmallVec<[Certificate; 2]>>,
     ) -> Result<Vec<Slot>, ReplayStageError> /* completed slots */ {
+        block_verification_sessions.record_ready_outcomes();
+        block_verification_sessions
+            .abort_blocks_not_in(&process_active_banks_context.bank_forks)
+            .map_err(|_: SchedulerShutdownError| {
+                ReplayStageError::BlockVerificationStageShutdown
+            })?;
         let bank_replay_result_trackers = Self::prepare_active_banks_for_replay(
             process_active_banks_context,
             progress,
-            async_verification_freelist,
             my_pubkey,
             vote_account,
         );
@@ -4406,13 +4298,14 @@ impl ReplayStage {
             bank_replay_result_trackers,
             replay_timing,
             finalization_cert_sender,
+            block_verification_sessions,
         );
 
         // Process replay results.
         Self::process_replay_results(
             process_active_banks_context,
             progress,
-            async_verification_freelist,
+            block_verification_sessions,
             latest_validator_votes_for_frozen_banks,
             duplicate_slots_to_repair,
             purge_repair_slot_counter,
@@ -5268,7 +5161,7 @@ impl ReplayStage {
         context: &ProcessBankForksContext,
         my_pubkey: &Pubkey,
         progress: &mut ProgressMap,
-        async_verification_freelist: &mut Vec<AsyncVerificationProgress>,
+        block_verification_sessions: &mut BlockVerificationSessions,
     ) -> Result<(), TryRecvError> {
         if let Some(command) = bank_forks_controller_receiver.take_set_root_command() {
             Self::process_set_root_command(command, context, my_pubkey, progress);
@@ -5280,7 +5173,7 @@ impl ReplayStage {
                 command,
                 context,
                 progress,
-                async_verification_freelist,
+                block_verification_sessions,
             );
         }
     }
@@ -5334,7 +5227,7 @@ impl ReplayStage {
         command: BankForksCommand,
         context: &ProcessBankForksContext,
         progress: &mut ProgressMap,
-        async_verification_freelist: &mut Vec<AsyncVerificationProgress>,
+        block_verification_sessions: &mut BlockVerificationSessions,
     ) {
         debug_assert!(
             context
@@ -5388,7 +5281,7 @@ impl ReplayStage {
                     [slot],
                     &context.bank_forks,
                     progress,
-                    async_verification_freelist,
+                    block_verification_sessions,
                     None,
                 ) else {
                     unreachable!("clearing a bank without a transaction-history purge cannot fail")

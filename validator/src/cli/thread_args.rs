@@ -1,6 +1,7 @@
 //! Arguments for controlling the number of threads allocated for various tasks
 
 use {
+    block_verification_stage::{MAX_TRANSACTION_EXECUTION_WORKERS, SchedulerConfig},
     clap::{Arg, ArgMatches, value_t_or_exit},
     solana_accounts_db::{accounts_db, accounts_index},
     solana_clap_utils::{hidden_unless_forced, input_validators::is_within_range},
@@ -276,7 +277,13 @@ impl ThreadArg for ReplayTransactionsThreadsArg {
         "Number of threads to use for PoH and transaction signature verification during replay";
 
     fn default() -> usize {
-        num_cpus::get()
+        SchedulerConfig::default()
+            .num_transaction_execution_workers
+            .get()
+    }
+
+    fn max() -> usize {
+        num_cpus::get().min(MAX_TRANSACTION_EXECUTION_WORKERS.get())
     }
 }
 

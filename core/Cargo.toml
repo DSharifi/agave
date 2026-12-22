@@ -70,6 +70,7 @@ arc-swap = { workspace = true }
 arrayvec = { workspace = true }
 bincode = { workspace = true }
 bitvec = { workspace = true }
+block-verification-stage = { path = "../block-verification-stage" }
 bytes = { workspace = true }
 chrono = { workspace = true, features = ["default", "serde"] }
 crossbeam-channel = { workspace = true }
@@ -167,7 +168,6 @@ solana-transaction-error = { workspace = true }
 solana-transaction-status = { workspace = true }
 solana-turbine = { workspace = true }
 solana-unified-scheduler-logic = { workspace = true }
-solana-unified-scheduler-pool = { workspace = true }
 solana-validator-exit = { workspace = true }
 solana-version = { workspace = true }
 solana-vote = { workspace = true }
