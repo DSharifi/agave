@@ -8,21 +8,19 @@ use {
         blockstore_meta::SlotMeta,
         entry_notifier_service::{EntryNotification, EntryNotifierSender, send_entry_notification},
         leader_schedule_cache::LeaderScheduleCache,
-        shred::MAX_FEC_SETS_PER_SLOT,
         use_snapshot_archives_at_startup::UseSnapshotArchivesAtStartup,
     },
     ExecuteTimingType::{NumExecuteBatches, TotalBatchesLen},
     agave_votor_messages::{
         certificate::Certificate, consensus_message::BlockId, migration::MigrationStatus,
     },
-    agave_worker_pool::{WorkerPool, WorkerPoolConfig},
     block_verification_stage::{
         messages::{BlockVerificationOutcome, VerificationFailureReason},
         stage::SchedulerShutdownError,
     },
     bytes::Bytes,
     chrono_humanize::{Accuracy, HumanTime, Tense},
-    crossbeam_channel::{Receiver, Sender},
+    crossbeam_channel::Sender,
     itertools::Itertools,
     log::*,
     scopeguard::defer,
@@ -33,9 +31,7 @@ use {
     solana_clock::Slot,
     solana_entry::{
         block_component::{ParsedBlockComponent, VersionedBlockMarker},
-        entry::{
-            self, EntrySliceTickCheck as _, EntryView, UnverifiedSignatures, create_ticks,
-        },
+        entry::{self, EntrySliceTickCheck as _, EntryView, create_ticks},
     },
     solana_genesis_config::GenesisConfig,
     solana_hash::Hash,
@@ -67,14 +63,11 @@ use {
         cmp,
         collections::{HashMap, HashSet},
         mem,
-        num::{NonZeroUsize, Saturating},
-        ops::{Index, Range},
+        num::Saturating,
+        ops::Index,
         path::PathBuf,
         result,
-        sync::{
-            Arc, RwLock,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
-        },
+        sync::{Arc, RwLock, atomic::AtomicBool},
         time::{Duration, Instant},
     },
     thiserror::Error,
@@ -1005,390 +998,6 @@ impl ConfirmationProgress {
             parent_bank_last_entry_hash: last_entry,
             ..Self::default()
         }
-    }
-}
-
-// return entries and signatures to the replay thread for deallocation to avoid creating unnecessary
-// arena contention from the pool workers
-enum AsyncVerificationResult {
-    Poh {
-        entries: Arc<VerificationBatch<Vec<entry::EntryVerificationData>>>,
-        elapsed_us: u64,
-        error: Option<BlockstoreProcessorError>,
-    },
-    Signatures {
-        signatures: Arc<VerificationBatch<UnverifiedSignatures<Bytes>>>,
-        elapsed_us: u64,
-        error: Option<BlockstoreProcessorError>,
-    },
-}
-
-// Wrapper used to track wall clock time for work that is split into multiple jobs and executed in
-// parallel. The last job to finish will decrement remaining_jobs to 0 and record the total elapsed
-// time since the batch was started.
-struct VerificationBatch<T> {
-    data: T,
-    started: Instant,
-    remaining_jobs: AtomicUsize,
-}
-
-impl<T> VerificationBatch<T> {
-    fn finish_job(&self) -> u64 {
-        if self.remaining_jobs.fetch_sub(1, Ordering::Relaxed) == 1 {
-            self.started.elapsed().as_micros() as u64
-        } else {
-            0
-        }
-    }
-}
-
-struct PohVerificationJob {
-    entries: Arc<VerificationBatch<Vec<entry::EntryVerificationData>>>,
-    range: Range<usize>,
-    start_hash: Hash,
-    slot: Slot,
-    result_sender: Sender<AsyncVerificationResult>,
-}
-
-impl PohVerificationJob {
-    fn run(self) {
-        let Self {
-            entries,
-            range,
-            start_hash,
-            slot,
-            result_sender,
-        } = self;
-        let verified = range.into_iter().all(|index| {
-            let previous_hash = if index == 0 {
-                &start_hash
-            } else {
-                &entries.data[index - 1].hash
-            };
-            entries.data[index].verify(previous_hash)
-        });
-        let elapsed_us = entries.finish_job();
-        let error = (!verified).then(|| {
-            warn!("Ledger proof of history failed at slot: {slot}");
-            BlockstoreProcessorError::InvalidBlock(BlockError::InvalidEntryHash)
-        });
-        let _ = result_sender.send(AsyncVerificationResult::Poh {
-            entries,
-            elapsed_us,
-            error,
-        });
-    }
-}
-
-struct SignaturesVerificationJob {
-    signatures: Arc<VerificationBatch<UnverifiedSignatures<Bytes>>>,
-    range: Range<usize>,
-    slot: Slot,
-    bank_id: BankId,
-    result_sender: Sender<AsyncVerificationResult>,
-    replay_vote_sender: Option<ReplayVoteSender>,
-}
-
-impl SignaturesVerificationJob {
-    fn run(self) {
-        let Self {
-            signatures,
-            range,
-            slot,
-            bank_id,
-            result_sender,
-            replay_vote_sender,
-        } = self;
-        let verified = range
-            .clone()
-            .all(|index| signatures.data.verify_signatures(index));
-        let elapsed_us = signatures.finish_job();
-        let error = (!verified).then_some(BlockstoreProcessorError::InvalidTransaction(
-            TransactionError::SignatureFailure,
-        ));
-        if let Some(err) = &error {
-            warn!("Ledger transaction signature verification failed at slot {slot}: {err}");
-            if let Some(replay_vote_sender) = &replay_vote_sender {
-                let _ = replay_vote_sender.send(ReplayVoteMessage::InvalidBank {
-                    replay_bank_id: bank_id,
-                    replay_slot: slot,
-                });
-            }
-        } else if let Some(replay_vote_sender) = &replay_vote_sender {
-            let message_hashes = range
-                .filter_map(|index| signatures.data.vote_transaction_message_hash(index))
-                .collect::<Vec<_>>();
-            if !message_hashes.is_empty() {
-                let _ = replay_vote_sender.send(ReplayVoteMessage::Verified {
-                    replay_bank_id: bank_id,
-                    replay_slot: slot,
-                    message_hashes,
-                });
-            }
-        }
-        let _ = result_sender.send(AsyncVerificationResult::Signatures {
-            signatures,
-            elapsed_us,
-            error,
-        });
-    }
-}
-
-enum VerificationJob {
-    Poh(PohVerificationJob),
-    Signatures(SignaturesVerificationJob),
-}
-
-impl VerificationJob {
-    fn run(self) {
-        match self {
-            Self::Poh(job) => job.run(),
-            Self::Signatures(job) => job.run(),
-        }
-    }
-}
-
-pub struct ReplayVerificationWorkerPool {
-    inner: WorkerPool<VerificationJob>,
-    #[allow(dead_code)]
-    job_capacity: usize,
-}
-
-impl ReplayVerificationWorkerPool {
-    pub fn new(num_workers: NonZeroUsize) -> Self {
-        // set the maximum number of jobs that can be sent replaying a completely full slot as
-        // the capacity, so we avoid blocking the replay thread when sending work. ~8MB of
-        // memory. Not load bearing, a smaller capacity would do, just cause more stalls.
-        let job_capacity = (MAX_FEC_SETS_PER_SLOT as usize)
-            // poh + signature verification
-            .checked_mul(2)
-            .unwrap()
-            // each poh/signature batch can be split into multiple jobs, at most 1 for each worker
-            .checked_mul(num_workers.get())
-            .expect("verification job queue capacity overflow");
-        Self::with_capacity(num_workers, job_capacity)
-    }
-
-    fn with_capacity(num_workers: NonZeroUsize, job_capacity: usize) -> Self {
-        let config = WorkerPoolConfig {
-            job_queue_capacity: NonZeroUsize::new(job_capacity)
-                .expect("verification job queue capacity must be nonzero"),
-            ..WorkerPoolConfig::new("solReplayVer", num_workers)
-        };
-        let inner = WorkerPool::spawn(config, |_worker_id| VerificationJob::run)
-            .expect("failed to spawn replay verification workers");
-        Self {
-            inner,
-            job_capacity,
-        }
-    }
-
-    fn send(&self, job: VerificationJob) {
-        self.inner.send(job);
-    }
-}
-
-pub struct AsyncVerificationProgress {
-    sender: Sender<AsyncVerificationResult>,
-    receiver: Receiver<AsyncVerificationResult>,
-    pending_jobs: usize,
-    first_error: Option<BlockstoreProcessorError>,
-    poh_verify_elapsed: u64,
-    transaction_verify_elapsed: u64,
-}
-
-#[allow(dead_code)]
-impl AsyncVerificationProgress {
-    pub fn new(result_channel_capacity: usize) -> Self {
-        assert_ne!(
-            result_channel_capacity, 0,
-            "verification result channel capacity must be nonzero"
-        );
-        let (sender, receiver) = crossbeam_channel::bounded(result_channel_capacity);
-        Self {
-            sender,
-            receiver,
-            pending_jobs: 0,
-            first_error: None,
-            poh_verify_elapsed: 0,
-            transaction_verify_elapsed: 0,
-        }
-    }
-
-    fn spawn_poh_verification(
-        &mut self,
-        worker_pool: &ReplayVerificationWorkerPool,
-        entries: Vec<entry::EntryVerificationData>,
-        start_hash: Hash,
-        slot: Slot,
-    ) -> result::Result<(), BlockstoreProcessorError> {
-        let item_count = entries.len();
-        if item_count == 0 {
-            return Ok(());
-        }
-        let sender = self.sender.clone();
-        self.send_jobs(worker_pool, entries, item_count, move |range, entries| {
-            VerificationJob::Poh(PohVerificationJob {
-                entries,
-                range,
-                start_hash,
-                slot,
-                result_sender: sender.clone(),
-            })
-        })
-    }
-
-    fn spawn_signature_verification(
-        &mut self,
-        worker_pool: &ReplayVerificationWorkerPool,
-        signatures: UnverifiedSignatures<Bytes>,
-        slot: Slot,
-        bank_id: BankId,
-        replay_vote_sender: Option<ReplayVoteSender>,
-    ) -> result::Result<(), BlockstoreProcessorError> {
-        let item_count = signatures.len();
-        if item_count == 0 {
-            return Ok(());
-        }
-        let sender = self.sender.clone();
-        self.send_jobs(
-            worker_pool,
-            signatures,
-            item_count,
-            move |range, signatures| {
-                VerificationJob::Signatures(SignaturesVerificationJob {
-                    signatures,
-                    range,
-                    slot,
-                    bank_id,
-                    result_sender: sender.clone(),
-                    replay_vote_sender: replay_vote_sender.clone(),
-                })
-            },
-        )
-    }
-
-    fn send_jobs<T>(
-        &mut self,
-        worker_pool: &ReplayVerificationWorkerPool,
-        data: T,
-        item_count: usize,
-        create_job: impl Fn(Range<usize>, Arc<VerificationBatch<T>>) -> VerificationJob,
-    ) -> result::Result<(), BlockstoreProcessorError> {
-        debug_assert!(item_count > 0);
-        let job_count = worker_pool.inner.num_workers().min(item_count);
-        let result_capacity = self.sender.capacity().unwrap();
-        assert!(
-            self.pending_jobs <= result_capacity,
-            "verification pending job count exceeds result channel capacity"
-        );
-
-        // Split the work evenly across workers. This is kinda naive but a good first impl.
-        let items_per_job = item_count / job_count;
-        let remainder = item_count % job_count;
-
-        // wrap the data in Arc<VerificationBatch> so that we can track the wall clock time to
-        // verify the whole thing
-        let data = Arc::new(VerificationBatch {
-            data,
-            started: Instant::now(),
-            remaining_jobs: AtomicUsize::new(job_count),
-        });
-
-        let mut range_start = 0;
-        for job_index in 0..job_count {
-            // The workers can be shared across banks. We never want them to stall because they've
-            // done their job but can't post the result.
-            if self.pending_jobs == result_capacity {
-                let result = self.receiver.recv().map_err(|_| {
-                    BlockstoreProcessorError::InvalidBlock(BlockError::InvalidEntryHash)
-                })?;
-                self.apply_result(result);
-            }
-
-            // the first `remainder` workers get an extra item each
-            let range_end = range_start + items_per_job + usize::from(job_index < remainder);
-            self.pending_jobs = self
-                .pending_jobs
-                .checked_add(1)
-                .expect("verification pending job count overflow");
-            worker_pool.send(create_job(range_start..range_end, Arc::clone(&data)));
-            range_start = range_end;
-        }
-
-        // all jobs must be sent before returning an error because
-        // `VerificationBatch::remaining_jobs` was initialized with `job_count`
-        if let Some(error) = self.first_error.take() {
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    // Collects all available results from the channel.
-    fn collect_available_results(&mut self) -> result::Result<(), BlockstoreProcessorError> {
-        while let Ok(result) = self.receiver.try_recv() {
-            self.apply_result(result);
-        }
-        if let Some(error) = self.first_error.take() {
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    // Waits for all pending jobs to complete and collects their results.
-    //
-    // This MUST be called at the end of a slot.
-    fn wait_for_all_results(&mut self) -> result::Result<(), BlockstoreProcessorError> {
-        while self.pending_jobs > 0 {
-            let result = self.receiver.recv().map_err(|_| {
-                BlockstoreProcessorError::InvalidBlock(BlockError::InvalidEntryHash)
-            })?;
-            self.apply_result(result);
-        }
-        if let Some(error) = self.first_error.take() {
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    fn apply_result(&mut self, result: AsyncVerificationResult) {
-        self.pending_jobs = self
-            .pending_jobs
-            .checked_sub(1)
-            .expect("verification result without a pending job");
-
-        let error = match result {
-            AsyncVerificationResult::Poh {
-                entries,
-                elapsed_us,
-                error,
-            } => {
-                self.poh_verify_elapsed = self.poh_verify_elapsed.saturating_add(elapsed_us);
-                drop(entries);
-                error
-            }
-            AsyncVerificationResult::Signatures {
-                signatures,
-                elapsed_us,
-                error,
-            } => {
-                self.transaction_verify_elapsed =
-                    self.transaction_verify_elapsed.saturating_add(elapsed_us);
-                drop(signatures);
-                error
-            }
-        };
-
-        if self.first_error.is_none() {
-            self.first_error = error;
-        }
-    }
-
-    fn take_timings(&mut self) -> (u64, u64) {
-        (
-            mem::take(&mut self.poh_verify_elapsed),
-            mem::take(&mut self.transaction_verify_elapsed),
-        )
     }
 }
 
@@ -2537,7 +2146,6 @@ pub mod tests {
             },
             shred::{ProcessShredsStats, Shred, Shredder},
         },
-        agave_transaction_view::transaction_view::SanitizedTransactionView,
         agave_votor_messages::{
             certificate::{CertSignature, GenesisCert},
             consensus_message::{Block, BlockId},
@@ -2565,7 +2173,7 @@ pub mod tests {
         },
         solana_pubkey::Pubkey,
         solana_runtime::{
-            bank::{BankIdGenerator, bank_hash_details::SlotDetails},
+            bank::bank_hash_details::SlotDetails,
             genesis_utils::{
                 self, ValidatorVoteKeypairs, create_genesis_config_with_tower_leader,
                 create_genesis_config_with_tower_vote_accounts,
@@ -2576,12 +2184,11 @@ pub mod tests {
             },
             transaction_execution::TransactionStatusMessage,
         },
-        solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
         solana_shred_version::compute_shred_version,
         solana_signer::Signer,
         solana_system_interface::error::SystemError,
         solana_system_transaction as system_transaction,
-        solana_transaction::{Transaction, sanitized::MessageHash},
+        solana_transaction::Transaction,
         solana_transaction_error::TransactionError,
         solana_unified_scheduler_pool::DefaultSchedulerPool,
         solana_vote::{vote_account::VoteAccount, vote_transaction},
@@ -2592,7 +2199,7 @@ pub mod tests {
         std::{
             assert_matches,
             collections::BTreeSet,
-            sync::{Arc, Barrier, Mutex, RwLock, atomic::Ordering},
+            sync::{Arc, Mutex, RwLock, atomic::Ordering},
             thread,
         },
         test_case::test_case,
@@ -5172,186 +4779,6 @@ pub mod tests {
                 TransactionError::SignatureFailure
             ))
         );
-    }
-
-    #[test]
-    fn test_verification_workers_small_capacity() {
-        let num_workers = 2;
-        let channel_capacity = 1;
-        let worker_pool = ReplayVerificationWorkerPool::with_capacity(
-            NonZeroUsize::new(num_workers).unwrap(),
-            channel_capacity,
-        );
-        let mut progress = AsyncVerificationProgress::new(channel_capacity);
-        let start_hash = Hash::new_unique();
-        let verification_entries = entry::entries_to_verification_data(&create_ticks(
-            (num_workers + 1) as u64,
-            1,
-            start_hash,
-        ));
-
-        for _ in 0..10 {
-            progress
-                .spawn_poh_verification(&worker_pool, verification_entries.clone(), start_hash, 0)
-                .unwrap();
-            assert_eq!(progress.pending_jobs, channel_capacity);
-        }
-
-        progress.wait_for_all_results().unwrap();
-        assert_eq!(progress.pending_jobs, 0);
-    }
-
-    #[test]
-    fn test_verification_workers_max_results() {
-        let num_workers = 4;
-        // ideally we'd use MAX_FEC_SETS_PER_SLOT here, but CI is too slow to be true
-        let fake_max_fec_sets_per_slot = 10usize;
-        let job_capacity = fake_max_fec_sets_per_slot
-            // poh + signature verification
-            .checked_mul(2)
-            .unwrap()
-            // each poh/signature batch can be split into multiple jobs, at most 1 for each worker
-            .checked_mul(num_workers)
-            .expect("verification job queue capacity overflow");
-        let worker_pool = ReplayVerificationWorkerPool::with_capacity(
-            NonZeroUsize::new(num_workers).unwrap(),
-            job_capacity,
-        );
-
-        // make sure that each batch generates work for each worker
-        let num_items = num_workers + 1;
-
-        let start_hash = Hash::new_unique();
-        let verification_entries =
-            entry::entries_to_verification_data(&create_ticks(num_items as u64, 1, start_hash));
-        let transaction = system_transaction::transfer(
-            &Keypair::new(),
-            &Pubkey::new_unique(),
-            1,
-            Hash::new_unique(),
-        );
-        let entry = Entry::new(&Hash::new_unique(), 1, vec![transaction; num_items]);
-
-        // Simulate two parallel banks. This tests that we make progress even when the number of
-        // jobs exceeds the capacity of the pool.
-        let result_channel_capacity = worker_pool.job_capacity;
-        let mut progresses = [
-            AsyncVerificationProgress::new(result_channel_capacity),
-            AsyncVerificationProgress::new(result_channel_capacity),
-        ];
-        let bank_id_generator = BankIdGenerator::default();
-
-        // simulate full slots
-        for _ in 0..fake_max_fec_sets_per_slot {
-            for (slot, progress) in progresses.iter_mut().enumerate() {
-                let slot = slot as Slot;
-                progress
-                    .spawn_poh_verification(
-                        &worker_pool,
-                        verification_entries.clone(),
-                        start_hash,
-                        slot,
-                    )
-                    .unwrap();
-                let unverified_signatures = entry::validate_and_hash_transactions(
-                    entry_views_for_tests(vec![entry.clone()]),
-                    num_items,
-                    transaction_hash_verify_thread_pool(),
-                    |unsanitized: UnsanitizedTransactionView<Bytes>| {
-                        let sanitized = unsanitized
-                            .sanitize()
-                            .map_err(|_| TransactionError::SanitizeFailure)?;
-                        let statically_loaded = RuntimeTransaction::<
-                            SanitizedTransactionView<Bytes>,
-                        >::try_new(
-                            sanitized, MessageHash::Compute, None
-                        )?;
-                        ReplayTransaction::try_new(
-                            statically_loaded,
-                            None,
-                            &agave_reserved_account_keys::ReservedAccountKeys::empty_key_set(),
-                        )
-                    },
-                )
-                .unwrap()
-                .unverified_signatures;
-                progress
-                    .spawn_signature_verification(
-                        &worker_pool,
-                        unverified_signatures,
-                        slot,
-                        bank_id_generator.next(),
-                        None,
-                    )
-                    .unwrap();
-            }
-        }
-
-        let expected_results = result_channel_capacity;
-        for progress in &progresses {
-            assert_eq!(progress.pending_jobs, expected_results);
-        }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while progresses
-            .iter()
-            .any(|progress| progress.receiver.len() < expected_results)
-            && Instant::now() < deadline
-        {
-            thread::yield_now();
-        }
-        let result_counts = progresses
-            .each_ref()
-            .map(|progress| progress.receiver.len());
-
-        for progress in &mut progresses {
-            progress.wait_for_all_results().unwrap();
-        }
-        assert_eq!(
-            result_counts, [expected_results; 2],
-            "verification workers did not send all results before the timeout"
-        );
-    }
-
-    #[test]
-    fn test_async_verification_progress_drop() {
-        struct BlockingVerificationJob {
-            job: VerificationJob,
-            barrier: Arc<Barrier>,
-        }
-
-        impl BlockingVerificationJob {
-            fn run(self) {
-                self.barrier.wait();
-                self.job.run();
-            }
-        }
-
-        let config = WorkerPoolConfig::new("solReplayTest", NonZeroUsize::MIN);
-        let pool = WorkerPool::spawn(config, |_worker_id| BlockingVerificationJob::run).unwrap();
-        let barrier = Arc::new(Barrier::new(2));
-        let progress = AsyncVerificationProgress::new(1);
-        let entries = Arc::new(VerificationBatch {
-            data: Vec::new(),
-            started: Instant::now(),
-            remaining_jobs: AtomicUsize::new(1),
-        });
-        let result_sender = progress.sender.clone();
-        pool.send(BlockingVerificationJob {
-            job: VerificationJob::Poh(PohVerificationJob {
-                entries,
-                range: 0..0,
-                start_hash: Hash::default(),
-                slot: 0,
-                result_sender,
-            }),
-            barrier: Arc::clone(&barrier),
-        });
-        // this tests that dropping the progress while a job is running does not panic. Can happen
-        // when a slot is dumped.
-        drop(progress);
-        barrier.wait();
-        // this will join the pool
-        drop(pool);
     }
 
     #[test]
