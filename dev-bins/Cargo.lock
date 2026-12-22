@@ -358,7 +358,6 @@ dependencies = [
  "solana-transaction",
  "solana-transaction-context",
  "solana-transaction-status",
- "solana-unified-scheduler-pool",
  "solana-version",
  "solana-vote",
  "solana-vote-program",

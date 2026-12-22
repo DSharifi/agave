@@ -14,10 +14,7 @@ use {
         utils::{create_all_accounts_run_dirs, validate_account_paths_for_direct_io},
     },
     solana_clock::Slot,
-    solana_core::{
-        resource_limits,
-        validator::{BlockProductionMethod, BlockVerificationMethod},
-    },
+    solana_core::{resource_limits, validator::BlockProductionMethod},
     solana_genesis_config::GenesisConfig,
     solana_genesis_utils::open_genesis_config,
     solana_geyser_plugin_manager::geyser_plugin_service::{
@@ -390,11 +387,6 @@ pub fn load_and_process_ledger(
     let leader_schedule_cache =
         LeaderScheduleCache::new_from_bank(&bank_forks.read().unwrap().root_bank());
 
-    let block_verification_method = value_t_or_exit!(
-        arg_matches,
-        "block_verification_method",
-        BlockVerificationMethod
-    );
     let block_production_method = value_t!(
         arg_matches,
         "block_production_method",
@@ -402,10 +394,7 @@ pub fn load_and_process_ledger(
     )
     .unwrap_or_default();
     block_production_method.warn_if_deprecated_value();
-    info!(
-        "Using: block-verification-method: {block_verification_method}, block-production-method: \
-         {block_production_method}",
-    );
+    info!("Using: block-production-method: {block_production_method}");
     let transaction_execution_context = TransactionExecutionContext {
         transaction_status_sender: transaction_status_sender.clone(),
         log_messages_bytes_limit: process_options.runtime_config.log_messages_bytes_limit,
@@ -651,12 +640,6 @@ mod tests {
 
         // Setup the arguments such that a new snapshot will be generated from the loaded snapshot
         let arg_matches = App::new("test")
-            .arg(
-                Arg::with_name("block_verification_method")
-                    .long("block-verification-method")
-                    .takes_value(true)
-                    .default_value("unified-scheduler"),
-            )
             .arg(
                 Arg::with_name("snapshot_slot")
                     .long("snapshot-slot")

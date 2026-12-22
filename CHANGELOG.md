@@ -28,6 +28,10 @@ Release channels have their own copy of this changelog:
 
 #### Changes
 
+* Blocks are replayed by the block verification stage instead of the unified scheduler.
+  * `--block-verification-method` and `--unified-scheduler-handler-threads` are deprecated and have no effect.
+  * `--replay-transactions-threads` sets the number of threads executing transactions during replay, at most 64. It
+  defaults to a quarter of the CPUs.
 * `--replay-forks-threads` is deprecated and has no effect. Forks are replayed serially, as they were by default.
 
 ### CLI
