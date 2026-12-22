@@ -141,6 +141,18 @@ fn is_update_parent_recoverable_replay_error(err: &BlockstoreProcessorError) -> 
     }
 }
 
+fn is_block_verification_stage_failure(err: &BlockstoreProcessorError) -> bool {
+    matches!(
+        err,
+        BlockstoreProcessorError::InvalidTransaction(_)
+            | BlockstoreProcessorError::InvalidBlock(BlockError::InvalidEntryHash)
+            | BlockstoreProcessorError::BlockComponentProcessor(
+                BlockComponentProcessorError::InvalidRewardCerts(_)
+                    | BlockComponentProcessorError::InvalidFinalizationCertificate(_)
+            )
+    )
+}
+
 /// Returns the recoverable dead-slot reason while the slot's final parent is
 /// not yet known.
 ///
@@ -177,17 +189,19 @@ fn soft_dead_reason(
             return Some(DeadSlotReason::ReplayFailureBeforeUpdateParent);
         }
 
-        // SpuriousUpdateParent is raised before the marker is consumed. At
+        // SpuriousUpdateParent is raised before the marker is consumed, and the
+        // block verification stage only fails what was submitted before it. At
         // equality, replay therefore has not executed past the new-parent
         // boundary and can safely restart from it. Other failures at the same
         // boundary remain terminal.
-        if replayed_shreds == replay_fec_set_index
-            && matches!(
-                err,
-                BlockstoreProcessorError::BlockComponentProcessor(
-                    BlockComponentProcessorError::SpuriousUpdateParent
-                )
+        let update_parent_is_spurious = matches!(
+            err,
+            BlockstoreProcessorError::BlockComponentProcessor(
+                BlockComponentProcessorError::SpuriousUpdateParent
             )
+        );
+        if replayed_shreds == replay_fec_set_index
+            && (update_parent_is_spurious || is_block_verification_stage_failure(err))
         {
             return Some(DeadSlotReason::ReplayFailureAtUpdateParent(
                 replay_fec_set_index,

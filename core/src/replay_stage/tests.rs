@@ -3741,7 +3741,7 @@ fn test_after_update_hard_dead() {
 
     let bank = bank_forks.read().unwrap().get(slot).unwrap();
     let p = ForkProgress::new(bank.last_blockhash(), Some(0), None, 0, 0);
-    p.replay_progress.write().unwrap().num_shreds = 5;
+    p.replay_progress.write().unwrap().num_shreds = 6;
     progress.insert(slot, p);
 
     let (replay_vote_sender, _replay_vote_receiver) = bounded(1024);
@@ -3772,10 +3772,35 @@ fn test_after_update_hard_dead() {
     ));
 }
 
-#[test_case(31, false; "before_update_parent_restarts")]
-#[test_case(32, false; "at_update_parent_restarts")]
-#[test_case(33, true; "after_update_parent_is_hard_dead")]
-fn test_spurious_update_parent_boundary(replayed_shreds: u64, should_be_hard: bool) {
+#[test_case(
+    31, BlockComponentProcessorError::SpuriousUpdateParent.into(), false;
+    "spurious_before_update_parent_restarts"
+)]
+#[test_case(
+    32, BlockComponentProcessorError::SpuriousUpdateParent.into(), false;
+    "spurious_at_update_parent_restarts"
+)]
+#[test_case(
+    33, BlockComponentProcessorError::SpuriousUpdateParent.into(), true;
+    "spurious_after_update_parent_is_hard_dead"
+)]
+#[test_case(
+    32, TransactionError::SignatureFailure.into(), false;
+    "invalid_transaction_at_update_parent_restarts"
+)]
+#[test_case(
+    33, TransactionError::SignatureFailure.into(), true;
+    "invalid_transaction_after_update_parent_is_hard_dead"
+)]
+#[test_case(
+    32, BlockComponentProcessorError::MissingParentMarker.into(), true;
+    "other_failure_at_update_parent_is_hard_dead"
+)]
+fn test_replay_failure_at_update_parent_boundary(
+    replayed_shreds: u64,
+    err: BlockstoreProcessorError,
+    should_be_hard: bool,
+) {
     let ReplayBlockstoreComponents {
         blockstore,
         vote_simulator,
@@ -3826,14 +3851,7 @@ fn test_spurious_update_parent_boundary(replayed_shreds: u64, should_be_hard: bo
         None,
         &migration_status,
     );
-    mark_replay_dead_slot(
-        &bank,
-        &BlockstoreProcessorError::BlockComponentProcessor(
-            BlockComponentProcessorError::SpuriousUpdateParent,
-        ),
-        &mut progress,
-        &mut dead_slot_context,
-    );
+    mark_replay_dead_slot(&bank, &err, &mut progress, &mut dead_slot_context);
     drop(dead_slot_context);
 
     if should_be_hard {
@@ -3938,6 +3956,49 @@ fn test_before_update_soft_dead() {
         progress.get(&slot).unwrap().dead_reason,
         Some(DeadSlotReason::ReplayFailureBeforeUpdateParent)
     ));
+}
+
+#[test]
+fn test_prefix_that_failed_before_its_update_parent_arrived_restarts() {
+    let ReplayBlockstoreComponents {
+        blockstore,
+        vote_simulator,
+        ..
+    } = replay_blockstore_components(Some(tr(0)), 1, None::<GenerateVotes>);
+    let VoteSimulator {
+        bank_forks,
+        mut progress,
+        ..
+    } = vote_simulator;
+
+    let slot = 4;
+    let bank0 = bank_forks.read().unwrap().get(0).unwrap();
+    let bank = Bank::new_from_parent(bank0, SlotLeader::default(), slot);
+    let bank = bank_forks.write().unwrap().insert(bank);
+    let mut p = ForkProgress::new(bank.last_blockhash(), Some(0), None, 0, 0);
+    p.replay_progress.write().unwrap().num_shreds = 32;
+    p.mark_dead(DeadSlotReason::ReplayFailureBeforeUpdateParent);
+    progress.insert(slot, p);
+    insert_update_parent_slot(&blockstore, slot, 0, 0, BlockId::new_unique(), 32);
+
+    let (replay_vote_sender, _replay_vote_receiver) = bounded(1024);
+    process_soft_dead_slots(
+        &Pubkey::new_unique(),
+        &blockstore,
+        &bank_forks,
+        &None,
+        &None,
+        &mut progress,
+        &mut block_verification_sessions_for_tests(&bank_forks),
+        &replay_vote_sender,
+        &post_migration_status_for_tests(),
+        None,
+        None,
+    )
+    .unwrap();
+
+    assert!(!blockstore.is_dead(slot));
+    assert!(progress.get(&slot).is_none());
 }
 
 #[test]

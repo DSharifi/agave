@@ -178,11 +178,13 @@ fn try_restart_slot_from_update_parent(
         .get(&slot)
         .map(|p| p.replay_progress.read().unwrap().num_shreds)
         .unwrap_or(0);
-    let failed_at_replay_fec_set_index = matches!(
-        dead_reason,
-        Some(DeadSlotReason::ReplayFailureAtUpdateParent(failed_index))
-            if failed_index == replay_fec_set_index
-    );
+    let failed_at_replay_fec_set_index = match dead_reason {
+        Some(DeadSlotReason::ReplayFailureBeforeUpdateParent) => true,
+        Some(DeadSlotReason::ReplayFailureAtUpdateParent(failed_index)) => {
+            failed_index == replay_fec_set_index
+        }
+        Some(DeadSlotReason::Hard) | None => false,
+    };
 
     if current_num_shreds > replay_fec_set_index
         || (current_num_shreds == replay_fec_set_index && !failed_at_replay_fec_set_index)
